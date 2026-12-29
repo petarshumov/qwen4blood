@@ -90,7 +90,7 @@ Decode cost grows with context: 18.5 ms/token at 2052 tokens, 22.9 ms/token at 4
 ## Quality
 
 - `cd engine && blood test --release` runs 70 tests, all passing.
-- `sh scripts/regress.sh` (requires the model, CUDA library and GPU) checks greedy ids at `--gpu-mb 0` against the sequential-prefill oracle, 16/16, and runs the KLD gate; both pass. The gate bands are last-position KLD <= 0.10, mean KLD <= 0.15 and position-0 KLD <= 0.80 nats; the 214-token auto-budget run measures mean 0.0415, position 0 0.510, last 0.0003.
+- `sh scripts/regress.sh` (requires the model, CUDA library and GPU) checks greedy ids at `--gpu-mb 0` against the sequential-prefill oracle, 16/16, and runs the KLD gate; both pass. The gate bands are last-position KLD <= 0.10, mean KLD <= 0.15 and position-0 KLD <= 0.80 nats; the 214-token auto-budget run measures mean 0.0415, position 0 0.510, last 0.0005.
 - All-position logits check: at `--gpu-mb 0`, `logits --positions all` is bit-identical (md5 equal) to the sequential-prefill reference on the 64- and 256-token prompts; batched and sequential prefill agree exactly.
 - Tokenizer parity: 58/58 cases in `tests/parity.py`.
 
