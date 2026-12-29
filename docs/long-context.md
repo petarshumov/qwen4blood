@@ -156,7 +156,7 @@ The residual long-context decode cost at p4096 after this change is ~1.3 ms/tok:
 
 ## Correctness, KLD and tests
 
-- `cuda/test_phase2`: **58 checks, 0 failures** (53 previous + 5 new: `attn_batch shim q8 kv` x2
+- `cuda/test_phase2`: **60 checks, 0 failures** (53 previous + 5 new: `attn_batch shim q8 kv` x2
   at AT_TOL loosened to 2e-2, max_rel 6.5e-3/7.1e-3; `attn_batch_compact q8 kernel` x3 at
   T=12/kind0, T=9/kind2, T=1 n_kv0=1400, max_rel 5.6e-3..7.0e-3; f32 tiled and split decode
   kernels pass the existing 2e-5 tests: T=12/T=9/T=7/T=1 n_kv0=4100, max_rel <=2.6e-6).
