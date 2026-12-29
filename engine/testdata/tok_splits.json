@@ -1,0 +1,1078 @@
+{
+ "n_cases": 65,
+ "cases": [
+  {
+   "name": "hello_world",
+   "text": "hello world",
+   "pieces": [
+    "hello",
+    " world"
+   ]
+  },
+  {
+   "name": "leading_space_word",
+   "text": " hello   world",
+   "pieces": [
+    " hello",
+    "  ",
+    " world"
+   ]
+  },
+  {
+   "name": "punct_words",
+   "text": "Hello, World!",
+   "pieces": [
+    "Hello",
+    ",",
+    " World",
+    "!"
+   ]
+  },
+  {
+   "name": "priority_the",
+   "text": "The quick brown fox",
+   "pieces": [
+    "The",
+    " quick",
+    " brown",
+    " fox"
+   ]
+  },
+  {
+   "name": "contractions",
+   "text": "its it's I'M WE'LL",
+   "pieces": [
+    "its",
+    " it",
+    "'s",
+    " I",
+    "'M",
+    " WE",
+    "'LL"
+   ]
+  },
+  {
+   "name": "numbers",
+   "text": "123 1234 456",
+   "pieces": [
+    "1",
+    "2",
+    "3",
+    " ",
+    "1",
+    "2",
+    "3",
+    "4",
+    " ",
+    "4",
+    "5",
+    "6"
+   ]
+  },
+  {
+   "name": "cjk",
+   "text": "你好世界 地図",
+   "pieces": [
+    "你好世界",
+    " 地図"
+   ]
+  },
+  {
+   "name": "accent",
+   "text": "café naïve",
+   "pieces": [
+    "café",
+    " naïve"
+   ]
+  },
+  {
+   "name": "combining",
+   "text": "éè",
+   "pieces": [
+    "éè"
+   ]
+  },
+  {
+   "name": "newlines_tabs",
+   "text": "line1\nline2\r\n\ttab",
+   "pieces": [
+    "line",
+    "1",
+    "\n",
+    "line",
+    "2",
+    "\r\n",
+    "\ttab"
+   ]
+  },
+  {
+   "name": "special_chat",
+   "text": "<|im_start|>user\nhi<|im_end|>",
+   "pieces": [
+    "<|",
+    "im",
+    "_start",
+    "|>",
+    "user",
+    "\n",
+    "hi",
+    "<|",
+    "im",
+    "_end",
+    "|>"
+   ]
+  },
+  {
+   "name": "special_tool",
+   "text": "<tool_call>hello</tool_call>",
+   "pieces": [
+    "<tool",
+    "_call",
+    ">hello",
+    "</",
+    "tool",
+    "_call",
+    ">"
+   ]
+  },
+  {
+   "name": "space_runs",
+   "text": "a  b   c    ",
+   "pieces": [
+    "a",
+    " ",
+    " b",
+    "  ",
+    " c",
+    "    "
+   ]
+  },
+  {
+   "name": "emoji",
+   "text": "😀🎉",
+   "pieces": [
+    "😀🎉"
+   ]
+  },
+  {
+   "name": "theory",
+   "text": "the theory",
+   "pieces": [
+    "the",
+    " theory"
+   ]
+  },
+  {
+   "name": "empty",
+   "text": "",
+   "pieces": []
+  },
+  {
+   "name": "english_sentence",
+   "text": "The quick brown fox jumps over the lazy dog.",
+   "pieces": [
+    "The",
+    " quick",
+    " brown",
+    " fox",
+    " jumps",
+    " over",
+    " the",
+    " lazy",
+    " dog",
+    "."
+   ]
+  },
+  {
+   "name": "contractions",
+   "text": "I'm sure they'll say it's what we'd've done, and you're right.",
+   "pieces": [
+    "I",
+    "'m",
+    " sure",
+    " they",
+    "'ll",
+    " say",
+    " it",
+    "'s",
+    " what",
+    " we",
+    "'d",
+    "'ve",
+    " done",
+    ",",
+    " and",
+    " you",
+    "'re",
+    " right",
+    "."
+   ]
+  },
+  {
+   "name": "contractions_upper",
+   "text": "I'M SURE THEY'LL SAY IT'S WHAT WE'D'VE DONE",
+   "pieces": [
+    "I",
+    "'M",
+    " SURE",
+    " THEY",
+    "'LL",
+    " SAY",
+    " IT",
+    "'S",
+    " WHAT",
+    " WE",
+    "'D",
+    "'VE",
+    " DONE"
+   ]
+  },
+  {
+   "name": "contraction_odd",
+   "text": "the long s ſ's x ſLL ok",
+   "pieces": [
+    "the",
+    " long",
+    " s",
+    " ſ",
+    "'s",
+    " x",
+    " ſLL",
+    " ok"
+   ]
+  },
+  {
+   "name": "code_python",
+   "text": "def fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n",
+   "pieces": [
+    "def",
+    " fib",
+    "(n",
+    "):\n",
+    "   ",
+    " a",
+    ",",
+    " b",
+    " =",
+    " ",
+    "0",
+    ",",
+    " ",
+    "1",
+    "\n",
+    "   ",
+    " for",
+    " _",
+    " in",
+    " range",
+    "(n",
+    "):\n",
+    "       ",
+    " a",
+    ",",
+    " b",
+    " =",
+    " b",
+    ",",
+    " a",
+    " +",
+    " b",
+    "\n",
+    "   ",
+    " return",
+    " a",
+    "\n"
+   ]
+  },
+  {
+   "name": "code_brackets",
+   "text": "if (a[b] != c) { d[e] = f(1, 2); } // <tag> & | ^ ~ ` $ % # @",
+   "pieces": [
+    "if",
+    " (",
+    "a",
+    "[b",
+    "]",
+    " !=",
+    " c",
+    ")",
+    " {",
+    " d",
+    "[e",
+    "]",
+    " =",
+    " f",
+    "(",
+    "1",
+    ",",
+    " ",
+    "2",
+    ");",
+    " }",
+    " //",
+    " <",
+    "tag",
+    ">",
+    " &",
+    " |",
+    " ^",
+    " ~",
+    " `",
+    " $",
+    " %",
+    " #",
+    " @"
+   ]
+  },
+  {
+   "name": "json_like",
+   "text": "{\"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"max_tokens\": 16}",
+   "pieces": [
+    "{\"",
+    "messages",
+    "\":",
+    " [{\"",
+    "role",
+    "\":",
+    " \"",
+    "user",
+    "\",",
+    " \"",
+    "content",
+    "\":",
+    " \"",
+    "hi",
+    "\"}],",
+    " \"",
+    "max",
+    "_tokens",
+    "\":",
+    " ",
+    "1",
+    "6",
+    "}"
+   ]
+  },
+  {
+   "name": "digits",
+   "text": "1234567890 007 3.14159 -42 1,000,000 0xDEADBEEF",
+   "pieces": [
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    " ",
+    "0",
+    "0",
+    "7",
+    " ",
+    "3",
+    ".",
+    "1",
+    "4",
+    "1",
+    "5",
+    "9",
+    " -",
+    "4",
+    "2",
+    " ",
+    "1",
+    ",",
+    "0",
+    "0",
+    "0",
+    ",",
+    "0",
+    "0",
+    "0",
+    " ",
+    "0",
+    "xDEADBEEF"
+   ]
+  },
+  {
+   "name": "mixed_numbers",
+   "text": "v2.0.1-beta1 build42 3D 4K 5.1.1",
+   "pieces": [
+    "v",
+    "2",
+    ".",
+    "0",
+    ".",
+    "1",
+    "-beta",
+    "1",
+    " build",
+    "4",
+    "2",
+    " ",
+    "3",
+    "D",
+    " ",
+    "4",
+    "K",
+    " ",
+    "5",
+    ".",
+    "1",
+    ".",
+    "1"
+   ]
+  },
+  {
+   "name": "accented_latin",
+   "text": "héllo wörld naïve café résumé über Straße",
+   "pieces": [
+    "héllo",
+    " wörld",
+    " naïve",
+    " café",
+    " résumé",
+    " über",
+    " Straße"
+   ]
+  },
+  {
+   "name": "combining_marks",
+   "text": "é à ö ñ á̂",
+   "pieces": [
+    "é",
+    " à",
+    " ö",
+    " ñ",
+    " á̂"
+   ]
+  },
+  {
+   "name": "cjk_chinese",
+   "text": "你好，世界！这是一个测试。中文分词测试。",
+   "pieces": [
+    "你好",
+    "，世界",
+    "！这是一个测试",
+    "。中文分词测试",
+    "。"
+   ]
+  },
+  {
+   "name": "cjk_japanese",
+   "text": "こんにちは世界、テストです。ひらがなカタカナ漢字",
+   "pieces": [
+    "こんにちは世界",
+    "、テストです",
+    "。ひらがなカタカナ漢字"
+   ]
+  },
+  {
+   "name": "cjk_korean",
+   "text": "안녕하세요 세계! 한국어 문장입니다.",
+   "pieces": [
+    "안녕하세요",
+    " 세계",
+    "!",
+    " 한국어",
+    " 문장입니다",
+    "."
+   ]
+  },
+  {
+   "name": "mixed_cjk_ascii",
+   "text": "RIT 罗切斯特理工学院 2026 年 Qwen4",
+   "pieces": [
+    "RIT",
+    " 罗切斯特理工学院",
+    " ",
+    "2",
+    "0",
+    "2",
+    "6",
+    " 年",
+    " Qwen",
+    "4"
+   ]
+  },
+  {
+   "name": "emoji",
+   "text": "😀🎉🚀👍🏽👨‍👩‍👧‍👦🇺🇸",
+   "pieces": [
+    "😀🎉🚀👍🏽👨‍👩‍👧‍👦🇺🇸"
+   ]
+  },
+  {
+   "name": "emoji_text",
+   "text": "hello 👋 world 🌍! ok 🚀🚀",
+   "pieces": [
+    "hello",
+    " 👋",
+    " world",
+    " 🌍!",
+    " ok",
+    " 🚀🚀"
+   ]
+  },
+  {
+   "name": "leading_spaces",
+   "text": "   leading spaces",
+   "pieces": [
+    "  ",
+    " leading",
+    " spaces"
+   ]
+  },
+  {
+   "name": "trailing_spaces",
+   "text": "trailing spaces   ",
+   "pieces": [
+    "trailing",
+    " spaces",
+    "   "
+   ]
+  },
+  {
+   "name": "internal_spaces",
+   "text": "a    b     c      d",
+   "pieces": [
+    "a",
+    "   ",
+    " b",
+    "    ",
+    " c",
+    "     ",
+    " d"
+   ]
+  },
+  {
+   "name": "tabs",
+   "text": "col1\tcol2\tcol3\t\tcol4",
+   "pieces": [
+    "col",
+    "1",
+    "\tcol",
+    "2",
+    "\tcol",
+    "3",
+    "\t",
+    "\tcol",
+    "4"
+   ]
+  },
+  {
+   "name": "newlines",
+   "text": "\n\n\n",
+   "pieces": [
+    "\n\n\n"
+   ]
+  },
+  {
+   "name": "crlf",
+   "text": "line1\r\nline2\r\nline3",
+   "pieces": [
+    "line",
+    "1",
+    "\r\n",
+    "line",
+    "2",
+    "\r\n",
+    "line",
+    "3"
+   ]
+  },
+  {
+   "name": "whitespace_mix",
+   "text": " \t \n \r\n  \t\t  ",
+   "pieces": [
+    " \t \n \r\n",
+    "  \t\t  "
+   ]
+  },
+  {
+   "name": "single_char",
+   "text": "a",
+   "pieces": [
+    "a"
+   ]
+  },
+  {
+   "name": "punctuation_run",
+   "text": "!!!???...---===+++***&&&",
+   "pieces": [
+    "!!!???...---===+++***&&&"
+   ]
+  },
+  {
+   "name": "brackets",
+   "text": "([{}]) <> | & ^ ~ ` $ % # @ \\ / : ;",
+   "pieces": [
+    "([{}])",
+    " <>",
+    " |",
+    " &",
+    " ^",
+    " ~",
+    " `",
+    " $",
+    " %",
+    " #",
+    " @",
+    " \\",
+    " /",
+    " :",
+    " ;"
+   ]
+  },
+  {
+   "name": "url",
+   "text": "https://example.com/path/to/page?q=1&b=2#frag",
+   "pieces": [
+    "https",
+    "://",
+    "example",
+    ".com",
+    "/path",
+    "/to",
+    "/page",
+    "?q",
+    "=",
+    "1",
+    "&b",
+    "=",
+    "2",
+    "#frag"
+   ]
+  },
+  {
+   "name": "markdown",
+   "text": "# Title\n\n- item **bold** _ital_ `code`\n\n```sh\necho hi\n```\n",
+   "pieces": [
+    "#",
+    " Title",
+    "\n\n",
+    "-",
+    " item",
+    " **",
+    "bold",
+    "**",
+    " _",
+    "ital",
+    "_",
+    " `",
+    "code",
+    "`\n\n",
+    "```",
+    "sh",
+    "\n",
+    "echo",
+    " hi",
+    "\n",
+    "```\n"
+   ]
+  },
+  {
+   "name": "special_inline",
+   "text": "before <|im_start|> after",
+   "pieces": [
+    "before",
+    " <|",
+    "im",
+    "_start",
+    "|>",
+    " after"
+   ]
+  },
+  {
+   "name": "special_multi",
+   "text": "<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n",
+   "pieces": [
+    "<|",
+    "im",
+    "_start",
+    "|>",
+    "user",
+    "\n",
+    "Hi",
+    " there",
+    "<|",
+    "im",
+    "_end",
+    "|>\n",
+    "<|",
+    "im",
+    "_start",
+    "|>",
+    "assistant",
+    "\n"
+   ]
+  },
+  {
+   "name": "special_vision",
+   "text": "<|vision_start|><|image_pad|><|vision_end|>",
+   "pieces": [
+    "<|",
+    "vision",
+    "_start",
+    "|><|",
+    "image",
+    "_pad",
+    "|><|",
+    "vision",
+    "_end",
+    "|>"
+   ]
+  },
+  {
+   "name": "special_tool",
+   "text": "<tool_call>\n<function=f>\n</function>\n</tool_call>",
+   "pieces": [
+    "<tool",
+    "_call",
+    ">\n",
+    "<function",
+    "=f",
+    ">\n",
+    "</",
+    "function",
+    ">\n",
+    "</",
+    "tool",
+    "_call",
+    ">"
+   ]
+  },
+  {
+   "name": "special_fim",
+   "text": "<|fim_prefix|>def f():<|fim_suffix|><|fim_pad|>pass<|fim_middle|>",
+   "pieces": [
+    "<|",
+    "fim",
+    "_prefix",
+    "|>",
+    "def",
+    " f",
+    "():<|",
+    "fim",
+    "_suffix",
+    "|><|",
+    "fim",
+    "_pad",
+    "|>",
+    "pass",
+    "<|",
+    "fim",
+    "_middle",
+    "|>"
+   ]
+  },
+  {
+   "name": "special_think",
+   "text": "show  thinkingx</think> and ⎿",
+   "pieces": [
+    "show",
+    " ",
+    " thinkingx",
+    "</",
+    "think",
+    ">",
+    " and",
+    " ⎿"
+   ]
+  },
+  {
+   "name": "greek",
+   "text": "αβγδε ΑΒΓΔΕ ώρα καλημέρα",
+   "pieces": [
+    "αβγδε",
+    " ΑΒΓΔΕ",
+    " ώρα",
+    " καλημέρα"
+   ]
+  },
+  {
+   "name": "cyrillic",
+   "text": "Привет мир! Как дела?",
+   "pieces": [
+    "Привет",
+    " мир",
+    "!",
+    " Как",
+    " дела",
+    "?"
+   ]
+  },
+  {
+   "name": "arabic",
+   "text": "مرحبا بالعالم، هذا اختبار.",
+   "pieces": [
+    "مرحبا",
+    " بالعالم",
+    "،",
+    " هذا",
+    " اختبار",
+    "."
+   ]
+  },
+  {
+   "name": "hebrew",
+   "text": "שלום עולם! זה מבחן",
+   "pieces": [
+    "שלום",
+    " עולם",
+    "!",
+    " זה",
+    " מבחן"
+   ]
+  },
+  {
+   "name": "thai",
+   "text": "สวัสดีครับ ผมชื่อสมชาย",
+   "pieces": [
+    "สวัสดีครับ",
+    " ผมชื่อสมชาย"
+   ]
+  },
+  {
+   "name": "devanagari",
+   "text": "नमस्ते दुनिया! यह परीक्षण है",
+   "pieces": [
+    "नमस्ते",
+    " दुनिया",
+    "!",
+    " यह",
+    " परीक्षण",
+    " है"
+   ]
+  },
+  {
+   "name": "math_symbols",
+   "text": "∑∫∞ ≤ ≥ ≠ ± × ÷ √π² α+β=γ",
+   "pieces": [
+    "∑∫∞",
+    " ≤",
+    " ≥",
+    " ≠",
+    " ±",
+    " ×",
+    " ÷",
+    " √",
+    "π",
+    "²",
+    " α",
+    "+β",
+    "=γ"
+   ]
+  },
+  {
+   "name": "zwj_text",
+   "text": "a‍b c‌d",
+   "pieces": [
+    "a",
+    "‍b",
+    " c",
+    "‌d"
+   ]
+  },
+  {
+   "name": "underscores",
+   "text": "foo_bar_baz1_2 __init__ x_y_z",
+   "pieces": [
+    "foo",
+    "_bar",
+    "_baz",
+    "1",
+    "_",
+    "2",
+    " __",
+    "init",
+    "__",
+    " x",
+    "_y",
+    "_z"
+   ]
+  },
+  {
+   "name": "space_punct",
+   "text": "hello , world ! how ; are ? you .",
+   "pieces": [
+    "hello",
+    " ,",
+    " world",
+    " !",
+    " how",
+    " ;",
+    " are",
+    " ?",
+    " you",
+    " ."
+   ]
+  },
+  {
+   "name": "unicode_punct",
+   "text": "wait… what? — really «quoted» 、テスト。",
+   "pieces": [
+    "wait",
+    "…",
+    " what",
+    "?",
+    " —",
+    " really",
+    " «",
+    "quoted",
+    "»",
+    " 、",
+    "テスト",
+    "。"
+   ]
+  },
+  {
+   "name": "nbsp",
+   "text": "a b c d e f",
+   "pieces": [
+    "a",
+    " b",
+    " c",
+    " d",
+    " e",
+    " f"
+   ]
+  },
+  {
+   "name": "long_word",
+   "text": "supercalifragilisticexpialidocioussupercalifragilisticexpialidocioussupercalifragilisticexpialidocioussupercalifragilisticexpialidocioussupercalifragilisticexpialidocious",
+   "pieces": [
+    "supercalifragilisticexpialidocioussupercalifragilisticexpialidocioussupercalifragilisticexpialidocioussupercalifragilisticexpialidocioussupercalifragilisticexpialidocious"
+   ]
+  },
+  {
+   "name": "long_digits",
+   "text": "123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890",
+   "pieces": [
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0"
+   ]
+  }
+ ]
+}

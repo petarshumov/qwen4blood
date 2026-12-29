@@ -1,0 +1,113 @@
+namespace qwen4blood
+
+priv fn gm_read(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => Vec.new<u8>() }
+}
+
+test "open fixture shards and find tensors in both shards" {
+    provide { std.sys.Host } {
+        let m = open("testdata/shards") catch { _ => { assert false; return } }
+        let t = find(m, "blk.0.ffn_down_exps.weight")
+        assert t is .Some
+        if t is .Some(v) {
+            assert v.shard == 0
+            assert v.kind == .Q4_K
+            assert v.ne0 == 512
+            assert v.ne1 == 3
+            assert v.ne2 == 1
+            assert v.ne3 == 1
+            assert v.size == 864
+            assert row_bytes(v) == 288
+        }
+        let t2 = find(m, "per_layer_token_embd.weight")
+        assert t2 is .Some
+        if t2 is .Some(v) {
+            assert v.shard == 1
+            assert v.kind == .IQ4_NL
+            assert v.ne0 == 128
+            assert v.ne1 == 3
+            assert v.size == 216
+            assert row_bytes(v) == 72
+        }
+        let t3 = find(m, "blk.1.ple_conv1d.weight")
+        assert t3 is .Some
+        if t3 is .Some(v) {
+            assert v.shard == 0
+            assert v.kind == .F16
+            assert v.ne0 == 4
+            assert v.ne1 == 3
+            assert row_bytes(v) == 8
+        }
+        assert find(m, "does.not.exist") is .None
+        close(move m)
+    }
+}
+
+test "tensor_bytes and row_span slice the mapped shards" {
+    provide { std.sys.Host } {
+        let raw_q4k = gm_read("testdata/q4_k.raw")
+        let raw_iq4 = gm_read("testdata/iq4_nl.raw")
+        let raw_f16 = gm_read("testdata/f16.raw")
+        let m = open("testdata/shards") catch { _ => { assert false; return } }
+        let t = find(m, "blk.0.ffn_down_exps.weight")
+        assert t is .Some
+        if t is .Some(v) {
+            let tb = tensor_bytes(m, v)
+            assert tb.len() == 864
+            assert std.bytes.eq(tb, raw_q4k.view_of())
+            for r in 0..3 {
+                let rs = row_span(m, v, r)
+                let want = raw_q4k.view_of()[r * 288..(r + 1) * 288]
+                assert std.bytes.eq(rs, want)
+            }
+            assert row_span(m, v, 3).len() == 0
+        }
+        let t2 = find(m, "per_layer_token_embd.weight")
+        if t2 is .Some(v) {
+            let tb = tensor_bytes(m, v)
+            assert tb.len() == 216
+            assert std.bytes.eq(tb, raw_iq4.view_of())
+            let rs = row_span(m, v, 2)
+            assert std.bytes.eq(rs, raw_iq4.view_of()[2 * 72..3 * 72])
+            assert !std.bytes.eq(rs, raw_f16.view_of())
+        }
+        let t3 = find(m, "blk.1.ple_conv1d.weight")
+        if t3 is .Some(v) {
+            let rs = row_span(m, v, 1)
+            assert std.bytes.eq(rs, raw_f16.view_of()[1 * 8..2 * 8])
+            let out = Vec.filled<f32>(4, 0.0)
+            assert dequant_row(v.kind, rs, mut out.view_of_mut())
+            let exp = gm_read("testdata/f16.f32")
+            let e = std.f32.from_bits(std.bytes.load_u32_le(exp.view_of(), 1 * 4 * 4))
+            assert out.view_of()[0] == e
+        }
+        close(move m)
+    }
+}
+
+test "row_span dequantizes through model table" {
+    provide { std.sys.Host } {
+        let exp = gm_read("testdata/q4_k.f32")
+        let m = open("testdata/shards") catch { _ => { assert false; return } }
+        let t = find(m, "blk.0.ffn_down_exps.weight")
+        assert t is .Some
+        if t is .Some(v) {
+            let out = Vec.filled<f32>(512, 0.0)
+            let rs = row_span(m, v, 1)
+            assert dequant_row(v.kind, rs, mut out.view_of_mut())
+            let ov = out.view_of()
+            let ev = exp.view_of()
+            let bad: u64 = 0
+            for i in 0..512 {
+                let e = std.f32.from_bits(std.bytes.load_u32_le(ev, (512 + i) * 4))
+                let d = if ov[i] > e { ov[i] - e } else { e - ov[i] }
+                let tol = 1e-6 * (if e < 0.0 { -e } else { e } + 1.0)
+                if !(d <= tol) {
+                    bad += 1
+                }
+            }
+            assert bad == 0
+        }
+        close(move m)
+    }
+}

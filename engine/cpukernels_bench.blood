@@ -1,0 +1,249 @@
+namespace qwen4blood
+
+pub const BENCH_Q4K_ROWS: u64 = 2048
+pub const BENCH_Q4K_K: u64 = 512
+pub const BENCH_MOE_EXPERTS: u64 = 8
+pub const BENCH_MOE_K: u64 = 2048
+pub const BENCH_MOE_FF: u64 = 512
+
+fn bench_x(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    let i: u64 = 0
+    while i < n {
+        let ii = i.to_i64()
+        let a = ((ii * 37 + 11) % 101) - 50
+        let b = ((ii * 13 + 7) % 29) - 14
+        v.push(a.to_f32() * 0.03125 + b.to_f32() * 0.015625)
+        i += 1
+    }
+    v
+}
+
+fn fill_pattern(len: u64, seed: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(len)
+    let s: u64 = seed | 1u64
+    let i: u64 = 0
+    while i < len {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        v.push((s >> 24u64).to_u8())
+        i += 1
+    }
+    v
+}
+
+fn fill_blocks(len: u64, seed: u64, block: u64) -> Vec<u8> {
+    let v = fill_pattern(len, seed)
+    let nb = len / block
+    for b in 0..nb {
+        let off = b * block
+        v[off] = 0u8
+        v[off + 1u64] = 0x3cu8
+        if block == BLOCK_Q4_K || block == BLOCK_Q5_K {
+            v[off + 2u64] = 0u8
+            v[off + 3u64] = 0x38u8
+        }
+    }
+    v
+}
+
+fn bench_q4k_w() -> Vec<u8> {
+    fill_blocks(BENCH_Q4K_ROWS * (BENCH_Q4K_K / QK_K) * BLOCK_Q4_K, 0x9e3779b97f4a7c15u64, BLOCK_Q4_K)
+}
+
+fn bench_iq4xs_len() -> u64 {
+    BENCH_MOE_FF * (BENCH_MOE_K / QK_K) * BLOCK_IQ4_XS
+}
+
+fn bench_down_len() -> u64 {
+    BENCH_MOE_K * (BENCH_MOE_FF / QK_K) * BLOCK_Q4_K
+}
+
+fn moe_layer_bytes() -> u64 {
+    BENCH_MOE_EXPERTS * (2u64 * bench_iq4xs_len() + bench_down_len())
+}
+
+fn bench_gate_w() -> Vec<u8> {
+    fill_blocks(BENCH_MOE_EXPERTS * bench_iq4xs_len(), 0x123456789abcdef1u64, BLOCK_IQ4_XS)
+}
+
+fn bench_down_w() -> Vec<u8> {
+    fill_blocks(BENCH_MOE_EXPERTS * bench_down_len(), 0xfedcba9876543211u64, BLOCK_Q4_K)
+}
+
+pub fn bench_q4k_2048x512(mut b: std.perf.Bencher) -> u64 {
+    let w = bench_q4k_w()
+    let x = bench_x(BENCH_Q4K_K)
+    let y = Vec.filled<f32>(BENCH_Q4K_ROWS, 0.0)
+    b.set_bytes_per_iter(w.len())
+    let acc: u64 = 0
+    while b.step() {
+        matvec_q4_k(w, BENCH_Q4K_ROWS, x, mut y)
+        acc = acc.wrapping_add(std.f32.black_box(y[0]).to_bits().to_u64())
+        acc = acc.wrapping_add(std.f32.black_box(y[BENCH_Q4K_ROWS - 1u64]).to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_q5k_2048x512(mut b: std.perf.Bencher) -> u64 {
+    let w = fill_blocks(BENCH_Q4K_ROWS * (BENCH_Q4K_K / QK_K) * BLOCK_Q5_K, 0x9e3779b97f4a7c15u64, BLOCK_Q5_K)
+    let x = bench_x(BENCH_Q4K_K)
+    let y = Vec.filled<f32>(BENCH_Q4K_ROWS, 0.0)
+    b.set_bytes_per_iter(w.len())
+    let acc: u64 = 0
+    while b.step() {
+        matvec_q5_k(w, BENCH_Q4K_ROWS, x, mut y)
+        acc = acc.wrapping_add(std.f32.black_box(y[0]).to_bits().to_u64())
+        acc = acc.wrapping_add(std.f32.black_box(y[BENCH_Q4K_ROWS - 1u64]).to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_q6k_2048x512(mut b: std.perf.Bencher) -> u64 {
+    let w = fill_blocks(BENCH_Q4K_ROWS * (BENCH_Q4K_K / QK_K) * BLOCK_Q6_K, 0x9e3779b97f4a7c15u64, BLOCK_Q6_K)
+    let x = bench_x(BENCH_Q4K_K)
+    let y = Vec.filled<f32>(BENCH_Q4K_ROWS, 0.0)
+    b.set_bytes_per_iter(w.len())
+    let acc: u64 = 0
+    while b.step() {
+        matvec_q6_k(w, BENCH_Q4K_ROWS, x, mut y)
+        acc = acc.wrapping_add(std.f32.black_box(y[0]).to_bits().to_u64())
+        acc = acc.wrapping_add(std.f32.black_box(y[BENCH_Q4K_ROWS - 1u64]).to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_q8k_2048x512(mut b: std.perf.Bencher) -> u64 {
+    let w = fill_blocks(BENCH_Q4K_ROWS * (BENCH_Q4K_K / QK8_0) * BLOCK_Q8_0, 0x9e3779b97f4a7c15u64, BLOCK_Q8_0)
+    let x = bench_x(BENCH_Q4K_K)
+    let y = Vec.filled<f32>(BENCH_Q4K_ROWS, 0.0)
+    b.set_bytes_per_iter(w.len())
+    let acc: u64 = 0
+    while b.step() {
+        matvec_q8_0(w, BENCH_Q4K_ROWS, x, mut y)
+        acc = acc.wrapping_add(std.f32.black_box(y[0]).to_bits().to_u64())
+        acc = acc.wrapping_add(std.f32.black_box(y[BENCH_Q4K_ROWS - 1u64]).to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_iq4xs_2048x512(mut b: std.perf.Bencher) -> u64 {
+    let w = fill_blocks(BENCH_Q4K_ROWS * (BENCH_Q4K_K / QK_K) * BLOCK_IQ4_XS, 0x9e3779b97f4a7c15u64, BLOCK_IQ4_XS)
+    let x = bench_x(BENCH_Q4K_K)
+    let y = Vec.filled<f32>(BENCH_Q4K_ROWS, 0.0)
+    b.set_bytes_per_iter(w.len())
+    let acc: u64 = 0
+    while b.step() {
+        matvec_iq4_xs(w, BENCH_Q4K_ROWS, x, mut y)
+        acc = acc.wrapping_add(std.f32.black_box(y[0]).to_bits().to_u64())
+        acc = acc.wrapping_add(std.f32.black_box(y[BENCH_Q4K_ROWS - 1u64]).to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_moe_layer8(mut b: std.perf.Bencher) -> u64 {
+    let gate = bench_gate_w()
+    let up = bench_gate_w()
+    let down = bench_down_w()
+    let x = bench_x(BENCH_MOE_K)
+    let h0 = Vec.filled<f32>(BENCH_MOE_FF, 0.0)
+    let h1 = Vec.filled<f32>(BENCH_MOE_FF, 0.0)
+    let out = Vec.filled<f32>(BENCH_MOE_K, 0.0)
+    let glen = bench_iq4xs_len()
+    let dlen = bench_down_len()
+    b.set_bytes_per_iter(moe_layer_bytes())
+    let acc: u64 = 0
+    while b.step() {
+        for e in 0..BENCH_MOE_EXPERTS {
+            let g = gate[e * glen .. e * glen + glen]
+            let u = up[e * glen .. e * glen + glen]
+            let d = down[e * dlen .. e * dlen + dlen]
+            matvec_iq4_xs(g, BENCH_MOE_FF, x, mut h0)
+            matvec_iq4_xs(u, BENCH_MOE_FF, x, mut h1)
+            for i in 0..BENCH_MOE_FF {
+                h0[i] = h0[i] * h1[i]
+            }
+            matvec_q4_k(d, BENCH_MOE_K, h0, mut out)
+            acc = acc.wrapping_add(std.f32.black_box(out[0]).to_bits().to_u64())
+        }
+    }
+    acc
+}
+
+fn round2(x: f64) -> f64 {
+    std.f64.round(x * 100.0) / 100.0
+}
+
+pub fn bench_report() -> str {
+    let w = bench_q4k_w()
+    let x = bench_x(BENCH_Q4K_K)
+    let y = Vec.filled<f32>(BENCH_Q4K_ROWS, 0.0)
+    let ck: u64 = 0
+    for i in 0..5u64 {
+        matvec_q4_k(w, BENCH_Q4K_ROWS, x, mut y)
+    }
+    ck = ck.wrapping_add(std.f32.black_box(y[0]).to_bits().to_u64())
+    let q_iters: u64 = 60
+    let t0 = std.perf.now_ns()
+    for i in 0..q_iters {
+        matvec_q4_k(w, BENCH_Q4K_ROWS, x, mut y)
+    }
+    let dt_q = std.perf.now_ns() - t0
+    ck = ck.wrapping_add(std.f32.black_box(y[BENCH_Q4K_ROWS - 1u64]).to_bits().to_u64())
+    let q_ns = dt_q.to_f64() / q_iters.to_f64()
+    let q_gbs = w.len().to_f64() * q_iters.to_f64() / dt_q.to_f64()
+    let q_toks = 1.0e9 / q_ns
+    let gate = bench_gate_w()
+    let up = bench_gate_w()
+    let down = bench_down_w()
+    let xm = bench_x(BENCH_MOE_K)
+    let h0 = Vec.filled<f32>(BENCH_MOE_FF, 0.0)
+    let h1 = Vec.filled<f32>(BENCH_MOE_FF, 0.0)
+    let out = Vec.filled<f32>(BENCH_MOE_K, 0.0)
+    let glen = bench_iq4xs_len()
+    let dlen = bench_down_len()
+    for e in 0..BENCH_MOE_EXPERTS {
+        let g = gate[e * glen .. e * glen + glen]
+        let u = up[e * glen .. e * glen + glen]
+        let d = down[e * dlen .. e * dlen + dlen]
+        matvec_iq4_xs(g, BENCH_MOE_FF, xm, mut h0)
+        matvec_iq4_xs(u, BENCH_MOE_FF, xm, mut h1)
+        for i in 0..BENCH_MOE_FF {
+            h0[i] = h0[i] * h1[i]
+        }
+        matvec_q4_k(d, BENCH_MOE_K, h0, mut out)
+    }
+    let m_iters: u64 = 12
+    let t1 = std.perf.now_ns()
+    for it in 0..m_iters {
+        for e in 0..BENCH_MOE_EXPERTS {
+            let g = gate[e * glen .. e * glen + glen]
+            let u = up[e * glen .. e * glen + glen]
+            let d = down[e * dlen .. e * dlen + dlen]
+            matvec_iq4_xs(g, BENCH_MOE_FF, xm, mut h0)
+            matvec_iq4_xs(u, BENCH_MOE_FF, xm, mut h1)
+            for i in 0..BENCH_MOE_FF {
+                h0[i] = h0[i] * h1[i]
+            }
+            matvec_q4_k(d, BENCH_MOE_K, h0, mut out)
+            ck = ck.wrapping_add(std.f32.black_box(out[0]).to_bits().to_u64())
+        }
+    }
+    let dt_m = std.perf.now_ns() - t1
+    let m_ns = dt_m.to_f64() / m_iters.to_f64()
+    let m_bytes = moe_layer_bytes()
+    let m_gbs = m_bytes.to_f64() * m_iters.to_f64() / dt_m.to_f64()
+    let m_toks = 1.0e9 / m_ns
+    let s1 = "cpu kernels bench report\n"
+    let s2 = "q4_k 2048x512 matvec: bytes=${w.len()} ns/iter=${round2(q_ns)} GB/s=${round2(q_gbs)} tok_per_s=${round2(q_toks)}\n"
+    let s3 = "8-expert moe layer (2x iq4_xs 512x2048 + q4_k 2048x512 per expert): bytes=${m_bytes} ns/iter=${round2(m_ns)} GB/s=${round2(m_gbs)} tok_per_s=${round2(m_toks)}\n"
+    let full = "whole-model token (40 moe layers x 8 experts): tok_per_s=${round2(1.0e9 / (m_ns * 40.0))}\n"
+    let s4 = "checksum=${ck}\n"
+    let all = s1
+    let all = "$all$s2"
+    let all = "$all$s3"
+    let all = "$all$full"
+    let all = "$all$s4"
+    all
+}

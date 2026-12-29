@@ -1,0 +1,150 @@
+namespace qwen4blood
+
+@derive(Copy, Eq, Show)
+pub enum GgufError {
+    Io,
+    NoShards,
+    TooManyShards,
+    BadHeader,
+    BadTensor,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TensorRef {
+    pub shard: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub kind: Kind,
+    pub ne0: u64,
+    pub ne1: u64,
+    pub ne2: u64,
+    pub ne3: u64,
+}
+
+pub struct Model {
+    priv s0: std.ReadMap,
+    priv s1: std.ReadMap,
+    priv has1: bool,
+    priv names: std.Map<str, TensorRef>,
+}
+
+priv fn gm_scan(buf: [u8], shard: u64, mut names: std.Map<str, TensorRef>) -> Option<u64> {
+    let info = gguf.inspect(buf, buf.len())
+    if !info.is_ok() {
+        return .None
+    }
+    let it = gguf.TensorIter.new(info)
+    while it.next(buf) is .Some(t) {
+        let .Some(kind) = kind_of(t.elem_type) else { return .None }
+        let .Some(name) = t.name.to_str(buf) else { return .None }
+        let tref = TensorRef {
+            shard,
+            offset: info.data_offset + t.offset,
+            size: t.byte_len,
+            kind,
+            ne0: t.dims[0],
+            ne1: t.dims[1],
+            ne2: t.dims[2],
+            ne3: t.dims[3],
+        }
+        names.insert(move name, tref)
+    }
+    .Some(info.data_offset)
+}
+
+priv fn gm_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { GgufError } {
+    let op = std.path.OsPath.from_str(path)
+    try { std.sys.Fs.mmap_ro_os(op)? } catch { _ => fail GgufError.Io }
+}
+
+priv fn gm_discard(move m: std.ReadMap) {
+    let r = try m.close()
+    let _ = r.ok()
+}
+
+pub fn open(dir: str) -> Model needs { std.sys.Fs } fails { GgufError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => fail GgufError.Io }
+    let files: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".gguf") {
+            files.push(e.name.clone())
+        }
+    }
+    files.sort()
+    if files.len() == 0 {
+        fail GgufError.NoShards
+    }
+    if files.len() > 2 {
+        fail GgufError.TooManyShards
+    }
+    let p0 = std.path.join(dir, files[0])
+    let map0 = gm_map(p0)?
+    let names: std.Map<str, TensorRef> = std.Map.new()
+    let .Some(_) = gm_scan(map0.view_of(), 0, mut names) else {
+        gm_discard(move map0)
+        fail GgufError.BadHeader
+    }
+    let has1 = files.len() == 2
+    if !has1 {
+        return Model { s0: map0, s1: std.ReadMap.empty(), has1: false, names: move names }
+    }
+    let p1 = std.path.join(dir, files[1])
+    let map1 = gm_map(p1) catch {
+        _ => {
+            gm_discard(move map0)
+            fail GgufError.Io
+        }
+    }
+    let .Some(_) = gm_scan(map1.view_of(), 1, mut names) else {
+        gm_discard(move map1)
+        gm_discard(move map0)
+        fail GgufError.BadHeader
+    }
+    Model { s0: map0, s1: move map1, has1: true, names: move names }
+}
+
+pub fn close(move m: Model) {
+    let Model { s0: m0, s1: m1, has1, names } = move m
+    let _ = has1
+    let _ = names.len()
+    gm_discard(move m0)
+    gm_discard(move m1)
+}
+
+pub fn find(m: Model, name: str) -> Option<TensorRef> {
+    m.names.lookup(name)
+}
+
+pub fn tensor_bytes(m: Model, t: TensorRef) -> [u8] {
+    let full: [u8] = if t.shard == 0 { m.s0.view_of() } else if m.has1 { m.s1.view_of() } else { m.s0.view_of()[0..0] }
+    if t.shard != 0 && !m.has1 {
+        return full
+    }
+    if t.offset > full.len() || t.size > full.len() - t.offset {
+        return full[0..0]
+    }
+    full[t.offset..t.offset + t.size]
+}
+
+pub fn row_bytes(t: TensorRef) -> u64 {
+    let be = block_elems(t.kind)
+    let bb = block_bytes(t.kind)
+    if t.ne0 % be != 0 {
+        return 0
+    }
+    (t.ne0 / be) * bb
+}
+
+pub fn row_span(m: Model, t: TensorRef, row: u64) -> [u8] {
+    let full: [u8] = if t.shard == 0 { m.s0.view_of() } else if m.has1 { m.s1.view_of() } else { m.s0.view_of()[0..0] }
+    let rb = row_bytes(t)
+    let rows = t.ne1 * t.ne2 * t.ne3
+    if row >= rows || rb == 0 {
+        return full[0..0]
+    }
+    let start = t.offset + row * rb
+    if start > full.len() || rb > full.len() - start {
+        return full[0..0]
+    }
+    full[start..start + rb]
+}

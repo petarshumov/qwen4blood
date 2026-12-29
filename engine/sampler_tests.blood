@@ -1,0 +1,137 @@
+namespace qwen4blood
+
+test "rng is deterministic and bounded" {
+    let a = Rng.new(12345)
+    let b = Rng.new(12345)
+    for i in 0..64 {
+        let xa: u64 = Rng.next_u64(mut a)
+        let xb: u64 = Rng.next_u64(mut b)
+        assert xa == xb
+    }
+    let c = Rng.new(1)
+    let d = Rng.new(2)
+    assert Rng.next_u64(mut c) != Rng.next_u64(mut d)
+    for i in 0..64 {
+        let f: f32 = Rng.next_f32(mut a)
+        assert f >= 0.0 && f < 1.0
+    }
+}
+
+test "greedy returns argmax and breaks ties by lowest index" {
+    let logits: [f32] = [0.1, -2.0, 5.0, 5.0, 3.0]
+    let cfg = SampleConfig { greedy: true, temperature: 0.7, top_k: 2, top_p: 0.5, min_p: 0.1, seed: 9 }
+    let r = Rng.new(1)
+    for i in 0..10 {
+        assert sample(mut r, logits, cfg) == 2
+    }
+    assert argmax(logits) == 2
+    let tie: [f32] = [1.0, 1.0, 1.0]
+    assert argmax(tie) == 0
+    let zero_temp = SampleConfig { greedy: false, temperature: 0.0 }
+    assert sample(mut r, logits, zero_temp) == 2
+}
+
+test "seeded sampling is deterministic" {
+    let logits: [f32] = [0.5, 1.2, 0.0, -0.5, 2.0, 0.3]
+    let cfg = SampleConfig { greedy: false, temperature: 0.8, top_k: 4, top_p: 0.9, min_p: 0.05, seed: 7 }
+    let r1 = Rng.new(4242)
+    let r2 = Rng.new(4242)
+    for i in 0..32 {
+        assert sample(mut r1, logits, cfg) == sample(mut r2, logits, cfg)
+    }
+    let r3 = Rng.new(4243)
+    let r4 = Rng.new(4242)
+    let diff: bool = false
+    for i in 0..32 {
+        let a: u32 = sample(mut r3, logits, cfg)
+        let b: u32 = sample(mut r4, logits, cfg)
+        if a != b { diff = true }
+    }
+    assert diff
+}
+
+test "top_k restricts candidates to the k most likely tokens" {
+    let logits: [f32] = [1.0, 0.5, 0.0]
+    let cfg = SampleConfig { greedy: false, temperature: 1.0, top_k: 2, top_p: 1.0, min_p: 0.0, seed: 3 }
+    let r = Rng.new(11)
+    let seen0: bool = false
+    let seen1: bool = false
+    for i in 0..200 {
+        let t: u32 = sample(mut r, logits, cfg)
+        assert t != 2
+        if t == 0 { seen0 = true }
+        if t == 1 { seen1 = true }
+    }
+    assert seen0 && seen1
+    let top1 = SampleConfig { greedy: false, temperature: 1.0, top_k: 1, top_p: 1.0, min_p: 0.0, seed: 5 }
+    let r2 = Rng.new(22)
+    for i in 0..50 {
+        assert sample(mut r2, logits, top1) == 0
+    }
+}
+
+test "top_p keeps the smallest nucleus" {
+    let logits: [f32] = [1.0, 0.5, 0.0]
+    let cfg = SampleConfig { greedy: false, temperature: 1.0, top_k: 0, top_p: 0.6, min_p: 0.0, seed: 1 }
+    let r = Rng.new(31)
+    let seen0: bool = false
+    let seen1: bool = false
+    for i in 0..200 {
+        let t: u32 = sample(mut r, logits, cfg)
+        assert t != 2
+        if t == 0 { seen0 = true }
+        if t == 1 { seen1 = true }
+    }
+    assert seen0 && seen1
+    let sharp: [f32] = [0.0, 0.0, 5.0]
+    let cfg2 = SampleConfig { greedy: false, temperature: 1.0, top_k: 0, top_p: 0.9, min_p: 0.0, seed: 2 }
+    let r2 = Rng.new(32)
+    for i in 0..50 {
+        assert sample(mut r2, sharp, cfg2) == 2
+    }
+}
+
+test "min_p filters tokens below the relative floor" {
+    let logits: [f32] = [1.0, 0.5, 0.0]
+    let cfg = SampleConfig { greedy: false, temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.5, seed: 1 }
+    let r = Rng.new(41)
+    let seen0: bool = false
+    let seen1: bool = false
+    for i in 0..200 {
+        let t: u32 = sample(mut r, logits, cfg)
+        assert t != 2
+        if t == 0 { seen0 = true }
+        if t == 1 { seen1 = true }
+    }
+    assert seen0 && seen1
+    let strict = SampleConfig { greedy: false, temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.9, seed: 1 }
+    let r2 = Rng.new(42)
+    for i in 0..50 {
+        assert sample(mut r2, logits, strict) == 0
+    }
+}
+
+test "low temperature concentrates on the argmax" {
+    let logits: [f32] = [0.0, 2.0, 1.0]
+    let cfg = SampleConfig { greedy: false, temperature: 0.01, top_k: 0, top_p: 1.0, min_p: 0.0, seed: 1 }
+    let r = Rng.new(77)
+    for i in 0..50 {
+        assert sample(mut r, logits, cfg) == 1
+    }
+}
+
+test "eos stop only fires when enabled" {
+    let on = SampleConfig { stop_eos: true }
+    let off = SampleConfig { stop_eos: false }
+    assert should_stop(on, 248046, 248046)
+    assert !should_stop(off, 248046, 248046)
+    assert !should_stop(on, 7, 248046)
+}
+
+test "empty logits yield token zero" {
+    let empty: [f32] = []
+    let cfg = SampleConfig { greedy: false, temperature: 1.0 }
+    let r = Rng.new(3)
+    assert sample(mut r, empty, cfg) == 0
+    assert argmax(empty) == 0
+}

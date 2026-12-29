@@ -1,0 +1,390 @@
+namespace qwen4blood
+
+priv fn model_tests_model_dir() -> str needs { std.sys.Env } {
+    let home: str = std.os.env("HOME") ?? "."
+    let dir: str = std.os.env("Q4B_MODEL_DIR") ?? "$home/models/qwen4/UD-IQ4_XS"
+    if dir.is_empty() { "$home/models/qwen4/UD-IQ4_XS" } else { dir }
+}
+
+test "config parses qwen4exp metadata from model shard" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = model_tests_model_dir()
+        let path: str = "$dir/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+        if std.sys.Fs.exists(path)? {
+            let hp: HParams = load_file(path)?
+            assert hp.n_layer == 40
+            assert hp.n_embd == 2048
+            assert hp.n_head == 16
+            assert hp.n_head_kv == 2
+            assert hp.n_expert == 256
+            assert hp.is_recr(0)
+            assert !hp.is_recr(3)
+            assert !hp.is_recr(39)
+            assert !hp.is_recr(40)
+            assert hp.is_attn(3) && hp.is_attn(7) && hp.is_attn(39)
+            assert hp.ple_n_heads == 16
+            assert hp.head_offsets[1] == 10000019
+            assert hp.head_vocabs[15] == 10000339
+            assert hp.n_attn_layers() == 10
+            assert hp.n_recr_layers() == 30
+            assert hp.mult0 == 23703573157769
+            assert hp.indexer_kpool == 4
+            assert hp.hc == 4
+            assert hp.n_hc_dim() == 8192
+            assert hp.n_conv_channels() == 8192
+            assert hp.n_conv_state() == 24576
+            assert hp.n_gdn_state() == 524288
+            assert hp.n_ple_hist() == 73728
+            assert hp.attn_index(3) == 0
+            assert hp.attn_index(7) == 1
+            assert hp.attn_index(39) == 9
+            assert hp.recr_index(0) == 0
+            assert hp.recr_index(4) == 3
+            assert hp.recr_index(38) == 29
+        }
+    }
+}
+
+test "activations and softmax" {
+    assert (sigmoid(0.0) - 0.5).abs() < 1e-6
+    assert (softplus(0.0) - 0.6931472).abs() < 1e-4
+    assert (silu(1.0) - 0.7310586).abs() < 1e-5
+    let v: Vec<f32> = [1.0, 2.0, 3.0]
+    softmax(mut v)
+    assert (v[0] + v[1] + v[2] - 1.0).abs() < 1e-5
+    assert v[2] > v[1] && v[1] > v[0]
+}
+
+test "norms" {
+    let x: [f32] = [3.0, 4.0]
+    let w: [f32] = [1.0, 1.0]
+    let out: Vec<f32> = Vec.filled<f32>(2, 0.0)
+    rmsnorm_row(x, w, 0.0, mut out)
+    assert (out[0] - 0.84852813).abs() < 1e-4
+    assert (out[1] - 1.1313708).abs() < 1e-4
+    let o2: Vec<f32> = Vec.filled<f32>(2, 0.0)
+    l2norm_row(x, 0.0, mut o2)
+    assert (o2[0] - 0.6).abs() < 1e-5
+    assert (o2[1] - 0.8).abs() < 1e-5
+}
+
+test "rope pos zero is identity and pos one rotates" {
+    let n_rot: u32 = 4
+    let cos_v: Vec<f32> = Vec.filled<f32>(2, 0.0)
+    let sin_v: Vec<f32> = Vec.filled<f32>(2, 0.0)
+    rope_cos_sin(0, n_rot, 10000.0, mut cos_v, mut sin_v)
+    let x: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let out: Vec<f32> = Vec.filled<f32>(5, 0.0)
+    rope_apply(x, n_rot, cos_v, sin_v, mut out)
+    for i in 0..5 { assert (out[i] - x[i]).abs() < 1e-6 }
+    rope_cos_sin(1, n_rot, 10000.0, mut cos_v, mut sin_v)
+    rope_apply(x, n_rot, cos_v, sin_v, mut out)
+    assert (out[0] - (cos_v[0] * 1.0 - sin_v[0] * 3.0)).abs() < 1e-5
+    assert (out[2] - (sin_v[0] * 1.0 + cos_v[0] * 3.0)).abs() < 1e-5
+    assert (out[4] - 5.0).abs() < 1e-6
+}
+
+test "ssm conv step with history" {
+    let hist: [f32] = [1.0, 2.0]
+    let x: [f32] = [3.0, 4.0]
+    let w: [f32] = [10.0, 100.0, 20.0, 200.0]
+    let out: Vec<f32> = Vec.filled<f32>(2, 0.0)
+    ssm_conv1d_step(hist, x, w, 2, 2, mut out)
+    assert (out[0] - 310.0).abs() < 1e-4
+    assert (out[1] - 840.0).abs() < 1e-4
+}
+
+test "gdn step single head" {
+    provide { std.tasks.PoolTasks } {
+    let q: [f32] = [1.0, 0.0]
+    let k: [f32] = [1.0, 0.0]
+    let v: [f32] = [2.0, 0.0]
+    let g: [f32] = [0.0]
+    let beta: [f32] = [1.0]
+    let st: Vec<f32> = Vec.filled<f32>(4, 0.0)
+    let out: Vec<f32> = Vec.filled<f32>(2, 0.0)
+    let delta: Vec<f32> = Vec.filled<f32>(2, 0.0)
+    gdn_step(q, k, v, g, beta, mut st, mut out, 2, 1, 1, mut delta)
+    let sc: f32 = 1.0 / (2.0f32).sqrt()
+    assert (out[0] - 2.0 * sc).abs() < 1e-4
+    assert out[1].abs() < 1e-6
+    assert (st[0] - 2.0).abs() < 1e-5
+    let v2: [f32] = [4.0, 0.0]
+    gdn_step(q, k, v2, g, beta, mut st, mut out, 2, 1, 1, mut delta)
+    assert (st[0] - 4.0).abs() < 1e-4
+    assert (out[0] - 4.0 * sc).abs() < 1e-4
+    }
+}
+
+test "topk and qsa mask" {
+    let scores: [f32] = [0.1, 0.9, 0.5, 0.2]
+    let sel: Vec<u32> = Vec.filled<u32>(2, 0)
+    let used: Vec<u8> = Vec.filled<u8>(4, 0)
+    topk_select(scores, 2, mut sel, mut used)
+    assert sel[0] == 1
+    assert sel[1] == 2
+    let allowed: Vec<u8> = Vec.filled<u8>(10, 0)
+    let used2: Vec<u8> = Vec.filled<u8>(4, 0)
+    let sc2: [f32] = [1.0, 4.0, 2.0]
+    qsa_mask_from_scores(sc2, 3, 8, 4, 10, mut allowed, mut used2)
+    assert allowed[0] == 0
+    assert allowed[3] == 0
+    assert allowed[4] == 1
+    assert allowed[5] == 1
+    assert allowed[7] == 1
+    assert allowed[8] == 1
+    assert allowed[9] == 1
+}
+
+test "qsa mask sparse matches greedy top-k" {
+    let n_pool: u32 = 600
+    let n_kv: u32 = 2404
+    let scores = Vec.filled<f32>(n_pool.to_u64(), 0.0)
+    for i in 0..n_pool.to_u64() {
+        scores[i] = ((i * 37u64 + 11u64) % 97u64).to_f32()
+    }
+    let allowed = Vec.filled<u8>(n_kv.to_u64(), 0)
+    let used = Vec.filled<u8>(n_pool.to_u64(), 0)
+    qsa_mask_from_scores(scores, n_pool, 2048, 4, n_kv, mut allowed, mut used)
+    let ref_allowed = Vec.filled<u8>(n_kv.to_u64(), 0)
+    let ref_used = Vec.filled<u8>(n_pool.to_u64(), 0)
+    for j in 0..512u64 {
+        let best: u64 = n_pool.to_u64()
+        let bestv: f32 = -1.0e38
+        for i in 0..n_pool.to_u64() {
+            if ref_used[i] == 0 && (best == n_pool.to_u64() || scores[i] > bestv) {
+                best = i
+                bestv = scores[i]
+            }
+        }
+        ref_used[best] = 1
+        for c in 0..4u64 { ref_allowed[best * 4u64 + c] = 1 }
+    }
+    for t in (n_pool.to_u64() * 4u64)..n_kv.to_u64() { ref_allowed[t] = 1 }
+    for i in 0..n_kv.to_u64() { assert allowed[i] == ref_allowed[i] }
+}
+
+test "attention token one head" {
+    provide { std.tasks.PoolTasks } {
+    let q: [f32] = [1.0, 0.0]
+    let kv: [f32] = [1.0, 0.0, 10.0, 20.0, 0.0, 1.0, 30.0, 40.0]
+    let allowed: [u8] = [1, 1]
+    let out: Vec<f32> = Vec.filled<f32>(2, 0.0)
+    let scores: Vec<f32> = Vec.filled<f32>(2, 0.0)
+    attention_token(q, kv, 2, allowed, 1, 1, 2, 1.0, 4, 0, 2, mut out, mut scores)
+    let e1: f32 = (1.0f32).exp()
+    let p0: f32 = e1 / (1.0 + e1)
+    let p1: f32 = 1.0 / (1.0 + e1)
+    assert (scores[0] - p0).abs() < 1e-4
+    assert (scores[1] - p1).abs() < 1e-4
+    assert (out[0] - (p0 * 10.0 + p1 * 30.0)).abs() < 1e-3
+    assert (out[1] - (p0 * 20.0 + p1 * 40.0)).abs() < 1e-3
+    }
+}
+
+test "ple row indices deterministic and in range" {
+    let cfg: HParams = HParams {}
+    let rows: Vec<u64> = Vec.filled<u64>(16, 0)
+    let mults: [u64; 3] = [cfg.mult0, cfg.mult1, cfg.mult2]
+    ple_row_indices(760, -1, -1, cfg.ple_eos_token_id, mults, cfg.head_offsets, cfg.head_vocabs, cfg.ple_heads_per_ngram, cfg.ple_ngram_size, mut rows)
+    for h in 0..16 {
+        assert rows[h] >= cfg.head_offsets[h]
+        assert rows[h] < cfg.head_offsets[h] + cfg.head_vocabs[h]
+    }
+    let rows2: Vec<u64> = Vec.filled<u64>(16, 0)
+    ple_row_indices(760, -1, -1, cfg.ple_eos_token_id, mults, cfg.head_offsets, cfg.head_vocabs, cfg.ple_heads_per_ngram, cfg.ple_ngram_size, mut rows2)
+    for h in 0..16 { assert rows[h] == rows2[h] }
+    let rows3: Vec<u64> = Vec.filled<u64>(16, 0)
+    ple_row_indices(760, 6511, 314, cfg.ple_eos_token_id, mults, cfg.head_offsets, cfg.head_vocabs, cfg.ple_heads_per_ngram, cfg.ple_ngram_size, mut rows3)
+    assert rows3[0] != rows[0]
+    assert rows3[8] != rows[8]
+}
+
+test "state allocation sizes" {
+    let cfg: HParams = HParams {}
+    let st: State = state_new(cfg)
+    assert st.gdn_s.len() == 15_728_640
+    assert st.gdn_conv.len() == 737_280
+    assert st.ple_conv.len() == 73_728
+}
+
+test "forward single token on model" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = model_tests_model_dir()
+        if std.sys.Fs.exists(dir)? {
+            let m4: Model4 = load(dir)?
+            assert validate(m4)
+            let st: State = state_new(m4.cfg)
+            let logits: Vec<f32> = forward_token(m4, mut st, 760u32)
+            assert logits.len() == 248320
+            let bestv: f32 = logits[0]
+            for i in 1..logits.len() {
+                if logits[i] > bestv { bestv = logits[i] }
+            }
+            assert bestv.is_finite()
+            assert st.pos == 1
+            let Model4 { store: store, cfg: _ } = move m4
+            close(move store)
+        }
+    }
+}
+
+test "forward prompt matches reference argmax" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = model_tests_model_dir()
+        if std.sys.Fs.exists(dir)? {
+            let m4: Model4 = load(dir)?
+            let st: State = state_new(m4.cfg)
+            let toks: [u32] = [760u32, 6511u32, 314u32, 9338u32, 369u32]
+            let logits: Vec<f32> = forward(m4, mut st, toks)
+            let best: u64 = 0
+            let bestv: f32 = logits[0]
+            for i in 1..logits.len() {
+                if logits[i] > bestv { bestv = logits[i]; best = i }
+            }
+            assert best == 11751
+            assert (bestv - 16.983374).abs() < 1.0
+            assert st.pos == 5
+            let Model4 { store: store, cfg: _ } = move m4
+            close(move store)
+        }
+    }
+}
+
+test "forward prompt logits match reference fixture" {
+    let fix: str = "../tests/ref/gen_prompt.logits.f32"
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = model_tests_model_dir()
+        if std.sys.Fs.exists(dir)? && std.sys.Fs.exists(fix)? {
+            let raw: Vec<u8> = std.sys.Fs.read(fix)?
+            let nref: u64 = raw.len() / 4
+            assert nref == 248320
+            let m4: Model4 = load(dir)?
+            let st: State = state_new(m4.cfg)
+            let toks: [u32] = [760u32, 6511u32, 314u32, 9338u32, 369u32]
+            let logits: Vec<f32> = forward(m4, mut st, toks)
+            let Model4 { store: store, cfg: _ } = move m4
+            close(move store)
+            let max_abs: f32 = 0.0
+            let sum_sq: f32 = 0.0
+            let dot: f32 = 0.0
+            let na: f32 = 0.0
+            let nb: f32 = 0.0
+            let ref_best: u64 = 0
+            let ref_bestv: f32 = -1.0e30
+            let got_best: u64 = 0
+            let got_bestv: f32 = -1.0e30
+            for i in 0..nref {
+                let rv: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+                let gv: f32 = logits[i]
+                let d: f32 = (rv - gv).abs()
+                if d > max_abs { max_abs = d }
+                sum_sq += d * d
+                dot += rv * gv
+                na += rv * rv
+                nb += gv * gv
+                if rv > ref_bestv { ref_bestv = rv; ref_best = i }
+                if gv > got_bestv { got_bestv = gv; got_best = i }
+            }
+            let rmse: f32 = (sum_sq / nref.to_f32()).sqrt()
+            let cos: f32 = dot / (na * nb).sqrt()
+            assert (got_bestv - ref_bestv).abs() < 0.5
+            assert got_best == ref_best
+            assert cos > 0.99
+            assert rmse < 0.3
+            assert max_abs < 2.0
+        }
+    }
+}
+
+
+test "batched prefill matches sequential prefill on model" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = model_tests_model_dir()
+        if std.sys.Fs.exists(dir)? {
+            let m4: Model4 = load(dir)?
+            let toks: [u32] = [760u32, 6511u32, 314u32, 9338u32, 369u32]
+            let s1: State = state_new(m4.cfg)
+            let l_seq: Vec<f32> = forward(m4, mut s1, toks)
+            let s2: State = state_new(m4.cfg)
+            let l_bat: Vec<f32> = forward_batch(m4, mut s2, toks)
+            let max_abs: f32 = 0.0
+            let b1: u64 = 0
+            let v1: f32 = l_seq[0]
+            let b2: u64 = 0
+            let v2: f32 = l_bat[0]
+            for i in 0..l_seq.len() {
+                let d: f32 = (l_seq[i] - l_bat[i]).abs()
+                if d > max_abs { max_abs = d }
+                if l_seq[i] > v1 { v1 = l_seq[i]; b1 = i }
+                if l_bat[i] > v2 { v2 = l_bat[i]; b2 = i }
+            }
+            assert b1 == b2
+            assert b1 == 11751
+            assert max_abs == 0.0
+            assert s2.pos == s1.pos
+            assert s2.kv.len() == s1.kv.len()
+            assert s2.idx_pool.len() == s1.idx_pool.len()
+            let Model4 { store: store, cfg: _ } = move m4
+            close(move store)
+        }
+    }
+}
+
+test "grouped nv8 prefill matches sequential prefill on model" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = model_tests_model_dir()
+        if std.sys.Fs.exists(dir)? {
+            let m4: Model4 = load(dir)?
+            let toks: Vec<u32> = Vec.filled<u32>(24, 6511u32)
+            let s1: State = state_new(m4.cfg)
+            let l_seq: Vec<f32> = forward(m4, mut s1, toks)
+            let s2: State = state_new(m4.cfg)
+            let l_bat: Vec<f32> = forward_batch(m4, mut s2, toks)
+            let max_abs: f32 = 0.0
+            let b1: u64 = 0
+            let v1: f32 = l_seq[0]
+            let b2: u64 = 0
+            let v2: f32 = l_bat[0]
+            for i in 0..l_seq.len() {
+                let d: f32 = (l_seq[i] - l_bat[i]).abs()
+                if d > max_abs { max_abs = d }
+                if l_seq[i] > v1 { v1 = l_seq[i]; b1 = i }
+                if l_bat[i] > v2 { v2 = l_bat[i]; b2 = i }
+            }
+            assert b1 == b2
+            assert max_abs == 0.0
+            assert s2.pos == s1.pos
+            let Model4 { store: store, cfg: _ } = move m4
+            close(move store)
+        }
+    }
+}
+
+test "greedy decode matches llama.cpp token-by-token oracle" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = model_tests_model_dir()
+        if std.sys.Fs.exists(dir)? {
+            let m4: Model4 = load(dir)?
+            let st: State = state_new(m4.cfg)
+            let prompt: [u32] = [760u32, 6511u32, 314u32, 9338u32, 369u32]
+            let expect: [u32; 16] = [11751u32, 13u32, 561u32, 6511u32, 314u32, 9564u32, 369u32, 19241u32, 13u32, 561u32, 6511u32, 314u32, 14898u32, 369u32, 21047u32, 13u32]
+            let logits: Vec<f32> = forward(m4, mut st, prompt)
+            for step in 0..16 {
+                let best: u64 = 0
+                let bestv: f32 = logits[0]
+                for i in 1..logits.len() {
+                    if logits[i] > bestv { bestv = logits[i]; best = i }
+                }
+                let got: u32 = best.to_u32()
+                assert got == expect[step]
+                if step + 1 < 16 {
+                    let one: [u32] = [got]
+                    logits = forward(m4, mut st, one)
+                }
+            }
+            let Model4 { store: store, cfg: _ } = move m4
+            close(move store)
+        }
+    }
+}

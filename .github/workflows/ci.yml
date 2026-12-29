@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Required legal and project files
+        run: |
+          test -s LICENSE
+          test -s THIRD_PARTY_NOTICES.md
+          test -s CONTRIBUTING.md
+          test -s README.md
+          grep -q "MIT License" LICENSE
+          grep -q "Copyright (c) 2026 qwen4blood contributors" LICENSE
+
+      - name: Shell syntax
+        run: |
+          for f in cuda/build.sh scripts/*.sh; do
+            echo "checking $f"
+            sh -n "$f"
+          done
+
+      - name: Python syntax
+        run: |
+          python3 -m py_compile tools/*.py tests/*.py
+
+      - name: No committed build artifacts or model weights
+        run: |
+          bad=$(git ls-files | grep -E '\.(so|o|a|pyc)$' || true)
+          gguf=$(git ls-files '*.gguf' | grep -v '^engine/testdata/' || true)
+          if [ -n "$bad$gguf" ]; then
+            echo "Tracked binary artifact or model file:" >&2
+            echo "$bad" >&2
+            echo "$gguf" >&2
+            exit 1
+          fi
+          if git ls-files | grep -q 'libcudart'; then
+            echo "libcudart must not be tracked" >&2
+            exit 1
+          fi

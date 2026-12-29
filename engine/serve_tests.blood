@@ -1,0 +1,49 @@
+namespace qwen4blood
+
+priv fn serve_tests_model_dir() -> str needs { std.sys.Env } {
+    let home: str = std.os.env("HOME") ?? "."
+    let dir: str = std.os.env("Q4B_MODEL_DIR") ?? "$home/models/qwen4/UD-IQ4_XS"
+    if dir.is_empty() { "$home/models/qwen4/UD-IQ4_XS" } else { dir }
+}
+
+test "generate resets gpu slot state between calls" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = serve_tests_model_dir()
+        let tokp: str = "$dir/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+        if std.sys.Fs.exists(dir)? {
+            let budget: u64 = 768u64 * 1048576u64
+            if gpu_free_vram() > budget + 536870912u64 {
+                let tok: Tokenizer = Tokenizer.load_file(tokp)?
+                let m4: Model4 = load(dir)?
+                let _ = gpu_enable(mut m4, budget)
+                assert m4.gpu.on
+                let scfg: SampleConfig = SampleConfig {
+                    greedy: true,
+                    temperature: 0.0,
+                    top_k: 0u64,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    seed: 0u64,
+                    stop_eos: true,
+                }
+                let a: GenOutput = generate(m4, m4.cfg, tok, "The capital of France is", 8u64, scfg, false)
+                let b: GenOutput = generate(m4, m4.cfg, tok, "The capital of France is", 8u64, scfg, false)
+                let c: GenOutput = generate(m4, m4.cfg, tok, "The capital of Germany is", 8u64, scfg, false)
+                let d: GenOutput = generate(m4, m4.cfg, tok, "The capital of Germany is", 8u64, scfg, false)
+                assert a.tokens.len() == 8u64
+                assert b.tokens.len() == a.tokens.len()
+                for i in 0..a.tokens.len() {
+                    assert a.tokens[i] == b.tokens[i]
+                }
+                assert c.tokens.len() == 8u64
+                assert d.tokens.len() == c.tokens.len()
+                for i in 0..c.tokens.len() {
+                    assert c.tokens[i] == d.tokens[i]
+                }
+                let Model4 { store, cfg: _, gpu: _ } = move m4
+                close(move store)
+                gpu_shutdown()
+            }
+        }
+    }
+}

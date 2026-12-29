@@ -1,0 +1,1319 @@
+namespace qwen4blood
+
+pub const USAGE: str = "qwen4blood - Qwen4-35B-A3B Blood inference engine\nusage:\n  qwen4blood gen [--prompt TEXT | --prompt-file PATH] [WORD...] [-n N | --max-tokens N] [--greedy] [--temp F | --temperature F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--stats] [--gpu-mb N] [--seq-prefill] [--mtp [--mtp-k N] [--mtp-vocab N]] [--lookup | --no-lookup] [--lookup-k N] [--model-dir DIR]\n    positional WORDs are joined into the prompt; -n/--max-tokens default 16; --greedy is --temp 0\n    --temp/--temperature default 1.0; --top-k default 0; --top-p default 1.0; --min-p default 0.0; --seed default 0\n    --stats prints timing counters; --seq-prefill prefills one token at a time (no batch); --gpu-mb default is auto\n    --mtp enables MTP speculation (greedy only); --mtp-k default 4; --mtp-vocab default 65536\n    --lookup defaults on for greedy generation; --lookup-k default 6; --no-lookup disables it\n    --model-dir DIR defaults to HOME/models/qwen4/UD-IQ4_XS\n  qwen4blood logits [--prompt TEXT | --prompt-file PATH] --out PATH | -o PATH [--positions last|all] [--top N] [-n N | --steps N | --force-ids IDS] [--seq-prefill] [--gpu-mb N] [--model-dir DIR]\n    --out/-o PATH output file for raw f32 logits (required); --positions default last; --top default 0\n    -n/--steps continue N greedy steps; --force-ids list of u32 token ids; --seq-prefill prefills one token at a time\n    --gpu-mb N default is auto; --model-dir DIR defaults to HOME/models/qwen4/UD-IQ4_XS\n  qwen4blood tok [--text TEXT | --content TEXT | WORD...] [--model-dir DIR]\n    --text/--content alias for the text to tokenize; positional WORDs are joined; --model-dir DIR defaults to HOME/models/qwen4/UD-IQ4_XS\n  qwen4blood info [--model-dir DIR]\n    --model-dir DIR defaults to HOME/models/qwen4/UD-IQ4_XS\n  qwen4blood serve [--port N | -p N] [--gpu-mb N] [--model-dir DIR]\n    --port/-p default 8081; --gpu-mb N default is auto; --model-dir DIR defaults to HOME/models/qwen4/UD-IQ4_XS\n  qwen4blood help | --help | -h\n    print this usage text\n"
+
+pub struct GenOpts {
+    pub prompt: str = "",
+    pub prompt_file: str = "",
+    pub n: u64 = 16,
+    pub greedy: bool = false,
+    pub temperature: f32 = 1.0,
+    pub top_k: u64 = 0,
+    pub top_p: f32 = 1.0,
+    pub min_p: f32 = 0.0,
+    pub seed: u64 = 0,
+    pub stats: bool = false,
+    pub gpu_mb: u64 = 768,
+    pub gpu_auto: bool = true,
+    pub seq_prefill: bool = false,
+    pub model_dir: str = "",
+    pub mtp: bool = false,
+    pub mtp_k: u64 = 4,
+    pub mtp_vocab: u64 = 65536,
+    pub lookup: bool = true,
+    pub lookup_explicit: bool = false,
+    pub lookup_k: u64 = 6,
+}
+
+pub struct TokOpts {
+    pub text: str = "",
+    pub specified: bool = false,
+    pub model_dir: str = "",
+}
+
+pub struct InfoOpts {
+    pub model_dir: str = "",
+}
+
+pub struct ServeOpts {
+    pub port: u16 = 8081,
+    pub gpu_mb: u64 = 768,
+    pub gpu_auto: bool = true,
+    pub model_dir: str = "",
+}
+
+pub struct LogitsOpts {
+    pub prompt: str = "",
+    pub prompt_file: str = "",
+    pub out: str = "",
+    pub positions_all: bool = false,
+    pub top: u64 = 0,
+    pub gpu_mb: u64 = 768,
+    pub gpu_auto: bool = true,
+    pub seq_prefill: bool = false,
+    pub steps: u64 = 0,
+    pub force_ids: str = "",
+    pub force_set: bool = false,
+    pub model_dir: str = "",
+}
+
+@derive(std.Json)
+priv struct ChatTemplateInput {
+    messages: Vec<ChatMessage>,
+}
+
+pub struct GenOutput {
+    pub text: str,
+    pub tokens: Vec<u32>,
+    pub prompt_tokens: u64,
+    pub finish_reason: str,
+    pub prefill_ns: u64,
+    pub decode_ns: u64,
+}
+
+priv fn emit(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+}
+
+priv fn default_model_dir() -> str needs { std.sys.Env } {
+    let home: str = std.os.env("HOME") ?? ""
+    if home.is_empty() {
+        return "models/qwen4/UD-IQ4_XS"
+    }
+    "$home/models/qwen4/UD-IQ4_XS"
+}
+
+priv fn resolve_model_dir(dir: str) -> str needs { std.sys.Env } {
+    if dir.is_empty() { default_model_dir() } else { dir.clone() }
+}
+
+priv fn parse_u64_arg(s: str) -> Option<u64> {
+    try {
+        let v: u64 = s.parse_u64()?
+        .Some(v)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn parse_f32_arg(s: str) -> Option<f32> {
+    match (try std.num.parse_f64(s)) {
+        .Ok(v) => .Some(v.to_f32()),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn ids_json(ids: [u32]) -> str {
+    let out: str = "["
+    for i in 0..ids.len() {
+        if i > 0 { out.push(", ") }
+        out.push_u64(ids[i].to_u64())
+    }
+    out.push("]")
+    out
+}
+
+priv fn load_tokenizer(shard: str) -> Tokenizer needs { std.sys.Fs } fails { TokError, std.os.Errno, std.sys.IoError } {
+    let p: std.path.OsPath = std.path.OsPath.from_str(shard)
+    let map: std.ReadMap = std.sys.Fs.mmap_ro_os(p)?
+    match (try Tokenizer.load(map.view_of())) {
+        .Ok(t) => {
+            std.ReadMap.close(move map)?
+            t
+        }
+        .Err(e) => {
+            std.ReadMap.close(move map)?
+            fail e
+        }
+    }
+}
+
+priv fn close_model4(move m: Model4) {
+    let Model4 { store, cfg, gpu: _ } = move m
+    let _ = cfg
+    close(move store)
+}
+
+priv fn t_encode(tok: Tokenizer, text: str) -> Vec<u32> {
+    encode(tok, text)
+}
+
+priv fn t_decode(tok: Tokenizer, ids: [u32]) -> str {
+    decode(tok, ids)
+}
+
+priv fn t_apply_chat(tok: Tokenizer, messages_json: str) -> str {
+    apply_chat_checked(tok, messages_json) catch {
+        TokError.MissingKey => "",
+        TokError.UnsupportedModel => "",
+        TokError.UnsupportedPre => "",
+        TokError.BadArray => "",
+        TokError.Truncated => "",
+        std.json.Bad { .. } => "",
+    }
+}
+
+pub fn generate(model: Model4, cfg: HParams, tok: Tokenizer, prompt: str, n: u64, scfg: SampleConfig, seq_prefill: bool) -> GenOutput needs { Qk, std.tasks.Tasks, std.sys.Clock } {
+    if model.gpu.on { gpu_state_reset() }
+    let prompt_ids: Vec<u32> = t_encode(tok, prompt)
+    let st: State = state_new(cfg)
+    let rng: Rng = Rng.new(scfg.seed)
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    if prompt_ids.len() == 0 {
+        return GenOutput { text: "", tokens: ids, prompt_tokens: 0u64, finish_reason: "error", prefill_ns: 0u64, decode_ns: 0u64 }
+    }
+    if n == 0 {
+        return GenOutput { text: "", tokens: ids, prompt_tokens: prompt_ids.len(), finish_reason: "length", prefill_ns: 0u64, decode_ns: 0u64 }
+    }
+    let eos: u32 = tok.eos_id()
+    let t_p0: u64 = std.sys.Clock.now()
+    let logits: Vec<f32> = if seq_prefill {
+        forward(model, mut st, prompt_ids.view_of())
+    } else {
+        forward_batch(model, mut st, prompt_ids.view_of())
+    }
+    let t_p1: u64 = std.sys.Clock.now()
+    let lv: Vec<f32> = logits
+    let next: u32 = sample(mut rng, lv.view_of(), scfg)
+    let finish: str = "length"
+    for step in 0..n {
+        if should_stop(scfg, next, eos) {
+            finish = "stop"
+            break
+        }
+        ids.push(next)
+        if step + 1 < n {
+            lv = forward_token_reuse(model, mut st, next, move lv)
+            next = sample(mut rng, lv.view_of(), scfg)
+        }
+    }
+    let t_d1: u64 = std.sys.Clock.now()
+    let text: str = t_decode(tok, ids.view_of())
+    GenOutput { text: text, tokens: ids, prompt_tokens: prompt_ids.len(), finish_reason: finish, prefill_ns: t_p1 - t_p0, decode_ns: t_d1 - t_p1 }
+}
+
+priv fn parse_gen(args: [str]) -> Result<GenOpts, str> {
+    let opts: GenOpts = GenOpts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--prompt" {
+            if i + 1 >= args.len() { return .Err("missing value for --prompt") }
+            opts.prompt = args[i + 1].clone()
+            i += 2
+        } else if a == "--prompt-file" {
+            if i + 1 >= args.len() { return .Err("missing value for --prompt-file") }
+            opts.prompt_file = args[i + 1].clone()
+            i += 2
+        } else if a == "-n" || a == "--max-tokens" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(n) => {
+                    opts.n = n
+                    i += 2
+                }
+                .None => return .Err("invalid integer for $a: $v"),
+            }
+        } else if a == "--greedy" {
+            opts.greedy = true
+            i += 1
+        } else if a == "--temp" || a == "--temperature" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
+            let v: str = args[i + 1]
+            match parse_f32_arg(v) {
+                .Some(t) => {
+                    opts.temperature = t
+                    i += 2
+                }
+                .None => return .Err("invalid number for $a: $v"),
+            }
+        } else if a == "--top-k" {
+            if i + 1 >= args.len() { return .Err("missing value for --top-k") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(k) => {
+                    opts.top_k = k
+                    i += 2
+                }
+                .None => return .Err("invalid integer for --top-k: $v"),
+            }
+        } else if a == "--top-p" {
+            if i + 1 >= args.len() { return .Err("missing value for --top-p") }
+            let v: str = args[i + 1]
+            match parse_f32_arg(v) {
+                .Some(p) => {
+                    opts.top_p = p
+                    i += 2
+                }
+                .None => return .Err("invalid number for --top-p: $v"),
+            }
+        } else if a == "--min-p" {
+            if i + 1 >= args.len() { return .Err("missing value for --min-p") }
+            let v: str = args[i + 1]
+            match parse_f32_arg(v) {
+                .Some(p) => {
+                    opts.min_p = p
+                    i += 2
+                }
+                .None => return .Err("invalid number for --min-p: $v"),
+            }
+        } else if a == "--seed" {
+            if i + 1 >= args.len() { return .Err("missing value for --seed") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(s) => {
+                    opts.seed = s
+                    i += 2
+                }
+                .None => return .Err("invalid integer for --seed: $v"),
+            }
+        } else if a == "--stats" {
+            opts.stats = true
+            i += 1
+        } else if a == "--seq-prefill" {
+            opts.seq_prefill = true
+            i += 1
+        } else if a == "--gpu-mb" {
+            if i + 1 >= args.len() { return .Err("missing value for --gpu-mb") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(g) => {
+                    opts.gpu_mb = g
+                    opts.gpu_auto = false
+                    i += 2
+                }
+                .None => return .Err("invalid integer for --gpu-mb: $v"),
+            }
+        } else if a == "--model-dir" {
+            if i + 1 >= args.len() { return .Err("missing value for --model-dir") }
+            opts.model_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--mtp" {
+            opts.mtp = true
+            i += 1
+        } else if a == "--mtp-k" {
+            if i + 1 >= args.len() { return .Err("missing value for --mtp-k") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(k) => {
+                    opts.mtp_k = k
+                    opts.mtp = true
+                    i += 2
+                }
+                .None => return .Err("invalid integer for $a: $v"),
+            }
+        } else if a == "--mtp-vocab" {
+            if i + 1 >= args.len() { return .Err("missing value for --mtp-vocab") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(n) => {
+                    opts.mtp_vocab = n
+                    opts.mtp = true
+                    i += 2
+                }
+                .None => return .Err("invalid integer for $a: $v"),
+            }
+        } else if a == "--lookup" {
+            opts.lookup = true
+            opts.lookup_explicit = true
+            i += 1
+        } else if a == "--no-lookup" {
+            opts.lookup = false
+            opts.lookup_explicit = true
+            i += 1
+        } else if a == "--lookup-k" {
+            if i + 1 >= args.len() { return .Err("missing value for --lookup-k") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(k) => {
+                    opts.lookup_k = k
+                    opts.lookup = true
+                    opts.lookup_explicit = true
+                    i += 2
+                }
+                .None => return .Err("invalid integer for $a: $v"),
+            }
+        } else if a.starts_with("-") {
+            return .Err("unknown option: $a")
+        } else {
+            if !opts.prompt.is_empty() {
+                opts.prompt.push(" ")
+            }
+            opts.prompt.push(a)
+            i += 1
+        }
+    }
+    .Ok(move opts)
+}
+
+priv fn parse_tok(args: [str]) -> Result<TokOpts, str> {
+    let opts: TokOpts = TokOpts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--text" || a == "--content" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
+            opts.text = args[i + 1].clone()
+            opts.specified = true
+            i += 2
+        } else if a == "--model-dir" {
+            if i + 1 >= args.len() { return .Err("missing value for --model-dir") }
+            opts.model_dir = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("-") {
+            return .Err("unknown option: $a")
+        } else {
+            if !opts.text.is_empty() {
+                opts.text.push(" ")
+            }
+            opts.text.push(a)
+            opts.specified = true
+            i += 1
+        }
+    }
+    if !opts.specified {
+        return .Err("no text given")
+    }
+    .Ok(move opts)
+}
+
+priv fn parse_info(args: [str]) -> Result<InfoOpts, str> {
+    let opts: InfoOpts = InfoOpts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--model-dir" {
+            if i + 1 >= args.len() { return .Err("missing value for --model-dir") }
+            opts.model_dir = args[i + 1].clone()
+            i += 2
+        } else {
+            return .Err("unknown option: $a")
+        }
+    }
+    .Ok(move opts)
+}
+
+priv fn parse_serve(args: [str]) -> Result<ServeOpts, str> {
+    let opts: ServeOpts = ServeOpts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--port" || a == "-p" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(p) => {
+                    if p > 65535 { return .Err("port out of range: $v") }
+                    opts.port = p.to_u16()
+                    i += 2
+                }
+                .None => return .Err("invalid port: $v"),
+            }
+        } else if a == "--gpu-mb" {
+            if i + 1 >= args.len() { return .Err("missing value for --gpu-mb") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(g) => {
+                    opts.gpu_mb = g
+                    opts.gpu_auto = false
+                    i += 2
+                }
+                .None => return .Err("invalid integer for --gpu-mb: $v"),
+            }
+        } else if a == "--model-dir" {
+            if i + 1 >= args.len() { return .Err("missing value for --model-dir") }
+            opts.model_dir = args[i + 1].clone()
+            i += 2
+        } else {
+            return .Err("unknown option: $a")
+        }
+    }
+    .Ok(move opts)
+}
+
+priv fn parse_logits(args: [str]) -> Result<LogitsOpts, str> {
+    let opts: LogitsOpts = LogitsOpts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--prompt" {
+            if i + 1 >= args.len() { return .Err("missing value for --prompt") }
+            opts.prompt = args[i + 1].clone()
+            i += 2
+        } else if a == "--prompt-file" {
+            if i + 1 >= args.len() { return .Err("missing value for --prompt-file") }
+            opts.prompt_file = args[i + 1].clone()
+            i += 2
+        } else if a == "--out" || a == "-o" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
+            opts.out = args[i + 1].clone()
+            i += 2
+        } else if a == "--positions" {
+            if i + 1 >= args.len() { return .Err("missing value for --positions") }
+            let v: str = args[i + 1]
+            if v == "all" {
+                opts.positions_all = true
+            } else if v == "last" {
+                opts.positions_all = false
+            } else {
+                return .Err("invalid --positions value: $v")
+            }
+            i += 2
+        } else if a == "--top" {
+            if i + 1 >= args.len() { return .Err("missing value for --top") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(k) => {
+                    opts.top = k
+                    i += 2
+                }
+                .None => return .Err("invalid integer for --top: $v"),
+            }
+        } else if a == "--gpu-mb" {
+            if i + 1 >= args.len() { return .Err("missing value for --gpu-mb") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(g) => {
+                    opts.gpu_mb = g
+                    opts.gpu_auto = false
+                    i += 2
+                }
+                .None => return .Err("invalid integer for --gpu-mb: $v"),
+            }
+        } else if a == "--seq-prefill" {
+            opts.seq_prefill = true
+            i += 1
+        } else if a == "-n" || a == "--steps" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
+            let v: str = args[i + 1]
+            match parse_u64_arg(v) {
+                .Some(n) => {
+                    opts.steps = n
+                    i += 2
+                }
+                .None => return .Err("invalid integer for $a: $v"),
+            }
+        } else if a == "--force-ids" {
+            if i + 1 >= args.len() { return .Err("missing value for --force-ids") }
+            opts.force_ids = args[i + 1].clone()
+            opts.force_set = true
+            i += 2
+        } else if a == "--model-dir" {
+            if i + 1 >= args.len() { return .Err("missing value for --model-dir") }
+            opts.model_dir = args[i + 1].clone()
+            i += 2
+        } else {
+            return .Err("unknown option: $a")
+        }
+    }
+    if opts.prompt.is_empty() && opts.prompt_file.is_empty() {
+        return .Err("--prompt or --prompt-file is required")
+    }
+    if opts.out.is_empty() {
+        return .Err("--out is required")
+    }
+    if opts.force_set && opts.steps > 0 {
+        return .Err("--force-ids and -n are mutually exclusive")
+    }
+    .Ok(move opts)
+}
+
+priv fn parse_force_ids(s: str) -> Option<Vec<u32>> {
+    let out: Vec<u32> = Vec.new()
+    let t: str = s.trim()
+    if t.is_empty() {
+        return .Some(move out)
+    }
+    let parts: Vec<str> = t.split(",")
+    for p in parts {
+        let q: str = p.trim()
+        if q.is_empty() { continue }
+        match parse_u64_arg(q) {
+            .Some(v) => {
+                if v > 4294967295u64 { return Option.None }
+                out.push(v.to_u32())
+            }
+            .None => return Option.None,
+        }
+    }
+    .Some(move out)
+}
+
+priv fn argmax_f32(x: [f32]) -> (u64, f32) {
+    let bi: u64 = 0
+    let bv: f32 = x[0]
+    for i in 1..x.len() {
+        if x[i] > bv {
+            bv = x[i]
+            bi = i
+        }
+    }
+    (bi, bv)
+}
+
+priv fn top_k_f32(x: [f32], k: u64) -> (Vec<u32>, Vec<f32>) {
+    let kk: u64 = if k > x.len() { x.len() } else { k }
+    let ids: Vec<u32> = Vec.with_capacity(kk)
+    let vals: Vec<f32> = Vec.with_capacity(kk)
+    for i in 0..x.len() {
+        if kk == 0u64 { continue }
+        let v: f32 = x[i]
+        let n: u64 = ids.len()
+        if n < kk {
+            ids.push(i.to_u32())
+            vals.push(v)
+            let j: u64 = ids.len() - 1u64
+            let q: u64 = j
+            while q > 0u64 {
+                if vals[q] > vals[q - 1u64] {
+                    let tv: f32 = vals[q - 1u64]
+                    vals[q - 1u64] = vals[q]
+                    vals[q] = tv
+                    let ti: u32 = ids[q - 1u64]
+                    ids[q - 1u64] = ids[q]
+                    ids[q] = ti
+                    q = q - 1u64
+                } else {
+                    q = 0u64
+                }
+            }
+        } else if v > vals[kk - 1u64] {
+            ids[kk - 1u64] = i.to_u32()
+            vals[kk - 1u64] = v
+            let q: u64 = kk - 1u64
+            while q > 0u64 {
+                if vals[q] > vals[q - 1u64] {
+                    let tv: f32 = vals[q - 1u64]
+                    vals[q - 1u64] = vals[q]
+                    vals[q] = tv
+                    let ti: u32 = ids[q - 1u64]
+                    ids[q - 1u64] = ids[q]
+                    ids[q] = ti
+                    q = q - 1u64
+                } else {
+                    q = 0u64
+                }
+            }
+        }
+    }
+    (ids, vals)
+}
+
+priv fn push_logits_bytes(mut b: std.bytes.Bytes, x: [f32]) {
+    for i in 0..x.len() {
+        b.push_u32_le(x[i].to_bits())
+    }
+}
+
+priv fn find_first_shard(dir: str) -> Option<str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.list(dir)) {
+        .Ok(entries) => {
+            let files: Vec<str> = Vec.new()
+            for e in entries {
+                if e.name.ends_with(".gguf") {
+                    files.push(e.name.clone())
+                }
+            }
+            files.sort()
+            match files.get_cloned(0) {
+                .Some(name) => .Some(std.path.join(dir, name)),
+                .None => Option.None,
+            }
+        }
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn run_gen(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Qk, std.tasks.Tasks } {
+    let opts: GenOpts = match parse_gen(args) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("qwen4blood gen: $msg")
+            return 2
+        }
+    }
+    if opts.prompt.is_empty() && opts.prompt_file.is_empty() {
+        std.sys.Stdio.eprintln("qwen4blood gen: --prompt or --prompt-file is required")
+        return 2
+    }
+    let greedy: bool = opts.greedy || !(opts.temperature > 0.0)
+    if opts.mtp && opts.lookup_explicit && opts.lookup {
+        std.sys.Stdio.eprintln("qwen4blood gen: --mtp and --lookup are mutually exclusive")
+        return 2
+    }
+    if opts.mtp && !greedy {
+        std.sys.Stdio.eprintln("qwen4blood gen: --mtp requires greedy sampling (--greedy or --temp 0)")
+        return 2
+    }
+    if opts.lookup_explicit && opts.lookup && !greedy {
+        std.sys.Stdio.eprintln("qwen4blood gen: --lookup requires greedy sampling (--greedy or --temp 0)")
+        return 2
+    }
+    let use_lookup: bool = opts.lookup && greedy && !opts.mtp
+    let dir: str = resolve_model_dir(opts.model_dir)
+    let shard: str = match find_first_shard(dir) {
+        .Some(p) => move p,
+        .None => {
+            std.sys.Stdio.eprintln("qwen4blood gen: no .gguf shards in $dir")
+            return 1
+        }
+    }
+    let prompt: str = if opts.prompt_file.is_empty() {
+        opts.prompt.clone()
+    } else {
+        try {
+            std.sys.Fs.read_text(opts.prompt_file)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("qwen4blood gen: cannot read prompt file ${opts.prompt_file}")
+                return 1
+            }
+        }
+    }
+    let prompt_n: u64 = prompt.len()
+    let t0: u64 = std.sys.Clock.now()
+    let tok: Tokenizer = try {
+        load_tokenizer(shard)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("qwen4blood gen: failed to load tokenizer from $shard")
+            return 1
+        }
+    }
+    let prompt_ids_check: Vec<u32> = t_encode(tok, prompt)
+    if prompt_ids_check.len() == 0u64 {
+        std.sys.Stdio.eprintln("qwen4blood gen: tokenized prompt is empty")
+        return 1
+    }
+    let model: Model4 = try {
+        load(dir)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("qwen4blood gen: failed to load model from $dir")
+            return 1
+        }
+    }
+    let cfg: HParams = model.cfg
+    let budget: u64 = if opts.gpu_auto { gpu_auto_bytes() } else { opts.gpu_mb * 1048576u64 }
+    let gpu_bytes: u64 = gpu_enable(mut model, budget)
+    let t1: u64 = std.sys.Clock.now()
+    let scfg: SampleConfig = SampleConfig {
+        greedy: greedy,
+        temperature: opts.temperature,
+        top_k: opts.top_k,
+        top_p: opts.top_p,
+        min_p: opts.min_p,
+        seed: opts.seed,
+        stop_eos: true,
+    }
+    if use_lookup {
+        let lr: MtpResult = generate_lookup(model, cfg, tok, prompt, opts.n, scfg, opts.lookup_k)
+        let t3: u64 = std.sys.Clock.now()
+        let n_out_l: u64 = lr.tokens.len()
+        if !lr.text.is_empty() {
+            emit(lr.text)
+        }
+        emit("\n")
+        if opts.stats {
+            let load_ms: f32 = (t1 - t0).to_f32() / 1000000.0
+            let gen_ms: f32 = (t3 - t1).to_f32() / 1000000.0
+            let tps: f32 = if gen_ms > 0.0 { n_out_l.to_f32() / (gen_ms / 1000.0) } else { 0.0 }
+            let are: f32 = if lr.drafted > 0 { lr.accepted.to_f32() / lr.drafted.to_f32() } else { 0.0 }
+            emit("load_ms: $load_ms\n")
+            emit("gen_ms: $gen_ms\n")
+            emit("prompt_bytes: $prompt_n\n")
+            emit("gpu_bytes: $gpu_bytes\n")
+            emit("prompt_tokens: ${lr.prompt_tokens}\n")
+            emit("generated_tokens: ${n_out_l}\n")
+            emit("finish_reason: ${lr.finish_reason}\n")
+            emit("lookup_k: ${opts.lookup_k}\n")
+            emit("lookup_rounds: ${lr.rounds}\n")
+            emit("lookup_drafted: ${lr.drafted}\n")
+            emit("lookup_accepted: ${lr.accepted}\n")
+            emit("lookup_accept_rate: $are\n")
+            emit("lookup_acc_pos: [")
+            for j in 0..lr.acc_pos.len() {
+                if j > 0 { emit(", ") }
+                let seg: str = ""
+                seg.push_u64(lr.acc_pos[j])
+                seg.push("/")
+                seg.push_u64(lr.draft_pos[j])
+                emit(seg)
+            }
+            emit("]\n")
+            emit("lookup_verify_tokens: ${lr.verify_toks}\n")
+            emit("lookup_decode_steps: ${lr.fallback_tokens}\n")
+            let l_pf: f32 = lr.prefill_ns.to_f32() / 1000000.0
+            let l_dec: f32 = if gen_ms > l_pf { gen_ms - l_pf } else { 0.0 }
+            let l_ptps: f32 = if l_pf > 0.0 { lr.prompt_tokens.to_f32() / (l_pf / 1000.0) } else { 0.0 }
+            let l_dr: f32 = lr.draft_ns.to_f32() / 1000000.0
+            let l_ve: f32 = lr.verify_ns.to_f32() / 1000000.0
+            let l_rw: f32 = lr.rewind_ns.to_f32() / 1000000.0
+            emit("prefill_ms: $l_pf\n")
+            emit("prefill_tok_per_s: $l_ptps\n")
+            emit("decode_ms: $l_dec\n")
+            emit("lookup_prefill_ms: $l_pf\n")
+            emit("lookup_draft_ms: $l_dr\n")
+            emit("lookup_verify_ms: $l_ve\n")
+            emit("lookup_rewind_ms: $l_rw\n")
+            emit("tok_per_s: $tps\n")
+        }
+        emit(ids_json(lr.tokens.view_of()))
+        emit("\n")
+        let Model4 { store, cfg: _, gpu: _ } = move model
+        close(move store)
+        return 0
+    }
+    if opts.mtp {
+        let mr: MtpResult = if opts.mtp_vocab == MTP_DRAFT_VOCAB_DEFAULT {
+            generate_mtp(model, cfg, tok, prompt, opts.n, scfg, opts.mtp_k)
+        } else {
+            generate_mtp_vocab(model, cfg, tok, prompt, opts.n, scfg, opts.mtp_k, opts.mtp_vocab)
+        }
+        let t3: u64 = std.sys.Clock.now()
+        let n_out_m: u64 = mr.tokens.len()
+        if !mr.text.is_empty() {
+            emit(mr.text)
+        }
+        emit("\n")
+        if opts.stats {
+            let load_ms: f32 = (t1 - t0).to_f32() / 1000000.0
+            let gen_ms: f32 = (t3 - t1).to_f32() / 1000000.0
+            let tps: f32 = if gen_ms > 0.0 { n_out_m.to_f32() / (gen_ms / 1000.0) } else { 0.0 }
+            let are: f32 = if mr.drafted > 0 { mr.accepted.to_f32() / mr.drafted.to_f32() } else { 0.0 }
+            emit("load_ms: $load_ms\n")
+            emit("gen_ms: $gen_ms\n")
+            emit("prompt_bytes: $prompt_n\n")
+            emit("gpu_bytes: $gpu_bytes\n")
+            emit("prompt_tokens: ${mr.prompt_tokens}\n")
+            emit("generated_tokens: ${n_out_m}\n")
+            emit("finish_reason: ${mr.finish_reason}\n")
+            emit("mtp_k: ${opts.mtp_k}\n")
+            emit("mtp_vocab: ${opts.mtp_vocab}\n")
+            emit("mtp_rounds: ${mr.rounds}\n")
+            emit("mtp_drafted: ${mr.drafted}\n")
+            emit("mtp_accepted: ${mr.accepted}\n")
+            emit("mtp_accept_rate: $are\n")
+            emit("mtp_acc_pos: [")
+            for j in 0..mr.acc_pos.len() {
+                if j > 0 { emit(", ") }
+                let seg: str = ""
+                seg.push_u64(mr.acc_pos[j])
+                seg.push("/")
+                seg.push_u64(mr.draft_pos[j])
+                emit(seg)
+            }
+            emit("]\n")
+            emit("mtp_steps: ${mr.mtp_steps}\n")
+            let m_pf: f32 = mr.prefill_ns.to_f32() / 1000000.0
+            let m_dr: f32 = mr.draft_ns.to_f32() / 1000000.0
+            let m_ve: f32 = mr.verify_ns.to_f32() / 1000000.0
+            let m_rw: f32 = mr.rewind_ns.to_f32() / 1000000.0
+            let m_rp: f32 = mr.repair_ns.to_f32() / 1000000.0
+            emit("mtp_prefill_ms: $m_pf\n")
+            emit("mtp_draft_ms: $m_dr\n")
+            emit("mtp_verify_ms: $m_ve\n")
+            emit("mtp_verify_tokens: ${mr.verify_toks}\n")
+            emit("mtp_rewind_ms: $m_rw\n")
+            emit("mtp_repair_ms: $m_rp\n")
+            emit("mtp_fallback_tokens: ${mr.fallback_tokens}\n")
+            let m_avg: f32 = if mr.margin_n > 0 { mr.margin_sum / mr.margin_n.to_f32() } else { 0.0 }
+            emit("mtp_draft_margin: $m_avg\n")
+            emit("mtp_draft_margin_min: ${mr.margin_min}\n")
+            emit("mtp_draft_margin0: ${mr.margin0}\n")
+            emit("tok_per_s: $tps\n")
+        }
+        emit(ids_json(mr.tokens.view_of()))
+        emit("\n")
+        let Model4 { store, cfg: _, gpu: _ } = move model
+        close(move store)
+        return 0
+    }
+    let out: GenOutput = generate(model, cfg, tok, prompt, opts.n, scfg, opts.seq_prefill)
+    let t2: u64 = std.sys.Clock.now()
+    let n_out: u64 = out.tokens.len()
+    if !out.text.is_empty() {
+        emit(out.text)
+    }
+    emit("\n")
+    if opts.stats {
+        let load_ms: f32 = (t1 - t0).to_f32() / 1000000.0
+        let gen_ms: f32 = (t2 - t1).to_f32() / 1000000.0
+        let tps: f32 = if gen_ms > 0.0 { n_out.to_f32() / (gen_ms / 1000.0) } else { 0.0 }
+        let prefill_ms: f32 = out.prefill_ns.to_f32() / 1000000.0
+        let decode_ms: f32 = out.decode_ns.to_f32() / 1000000.0
+        let ptok: u64 = out.prompt_tokens
+        let prefill_tps: f32 = if prefill_ms > 0.0 { ptok.to_f32() / (prefill_ms / 1000.0) } else { 0.0 }
+        emit("load_ms: $load_ms\n")
+        emit("gen_ms: $gen_ms\n")
+        emit("prefill_ms: $prefill_ms\n")
+        emit("prefill_tok_per_s: $prefill_tps\n")
+        emit("decode_ms: $decode_ms\n")
+        emit("prompt_bytes: ${prompt_n}\n")
+        emit("gpu_bytes: $gpu_bytes\n")
+        emit("prompt_tokens: ${out.prompt_tokens}\n")
+        emit("generated_tokens: ${n_out}\n")
+        emit("finish_reason: ${out.finish_reason}\n")
+        emit("tok_per_s: $tps\n")
+    }
+    emit(ids_json(out.tokens.view_of()))
+    emit("\n")
+    let Model4 { store, cfg: _, gpu: _ } = move model
+    close(move store)
+    0
+}
+
+priv fn run_logits(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Qk, std.tasks.Tasks } {
+    let opts: LogitsOpts = match parse_logits(args) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("qwen4blood logits: $msg")
+            return 2
+        }
+    }
+    let forced: Vec<u32> = if opts.force_set {
+        match parse_force_ids(opts.force_ids) {
+            .Some(v) => move v,
+            .None => {
+                std.sys.Stdio.eprintln("qwen4blood logits: invalid --force-ids list")
+                return 2
+            }
+        }
+    } else {
+        Vec.new()
+    }
+    let dir: str = resolve_model_dir(opts.model_dir)
+    let shard: str = match find_first_shard(dir) {
+        .Some(p) => move p,
+        .None => {
+            std.sys.Stdio.eprintln("qwen4blood logits: no .gguf shards in $dir")
+            return 1
+        }
+    }
+    let prompt: str = if opts.prompt_file.is_empty() {
+        opts.prompt.clone()
+    } else {
+        try {
+            std.sys.Fs.read_text(opts.prompt_file)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("qwen4blood logits: cannot read prompt file ${opts.prompt_file}")
+                return 1
+            }
+        }
+    }
+    let tok: Tokenizer = try {
+        load_tokenizer(shard)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("qwen4blood logits: failed to load tokenizer from $shard")
+            return 1
+        }
+    }
+    let model: Model4 = try {
+        load(dir)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("qwen4blood logits: failed to load model from $dir")
+            return 1
+        }
+    }
+    let cfg: HParams = model.cfg
+    let nv: u64 = cfg.n_vocab.to_u64()
+    let prompt_ids: Vec<u32> = t_encode(tok, prompt)
+    let nt: u64 = prompt_ids.len()
+    if nt == 0u64 {
+        std.sys.Stdio.eprintln("qwen4blood logits: tokenized prompt is empty")
+        let Model4 { store, cfg: _, gpu: _ } = move model
+        close(move store)
+        return 1
+    }
+    let t0: u64 = std.sys.Clock.now()
+    let budget: u64 = if opts.gpu_auto { gpu_auto_bytes() } else { opts.gpu_mb * 1048576u64 }
+    let gpu_bytes: u64 = gpu_enable(mut model, budget)
+    if model.gpu.on { gpu_state_reset() }
+    let t1: u64 = std.sys.Clock.now()
+    let st: State = state_new(cfg)
+    let hint_pos: u64 = (if opts.positions_all { nt } else { 1u64 }) + opts.steps + forced.len()
+    let bytes = std.bytes.Bytes.with_capacity(hint_pos * nv * 4u64)
+    let last: Vec<f32> = Vec.filled<f32>(nv, 0.0)
+    let t_pf0: u64 = std.sys.Clock.now()
+    if opts.positions_all && !opts.seq_prefill {
+        let bl: BatchLogits = forward_batch_multi(model, mut st, prompt_ids.view_of())
+        push_logits_bytes(mut bytes, bl.logits.view_of())
+        let off: u64 = (nt - 1u64) * nv
+        for i in 0..nv { last[i] = bl.logits[off + i] }
+    } else if opts.positions_all {
+        for i in 0..nt {
+            let l: Vec<f32> = forward_token(model, mut st, prompt_ids[i])
+            push_logits_bytes(mut bytes, l.view_of())
+            for j in 0..nv { last[j] = l[j] }
+        }
+    } else if opts.seq_prefill {
+        let l: Vec<f32> = forward(model, mut st, prompt_ids.view_of())
+        push_logits_bytes(mut bytes, l.view_of())
+        for j in 0..nv { last[j] = l[j] }
+    } else {
+        let l: Vec<f32> = forward_batch(model, mut st, prompt_ids.view_of())
+        push_logits_bytes(mut bytes, l.view_of())
+        for j in 0..nv { last[j] = l[j] }
+    }
+    let t_pf1: u64 = std.sys.Clock.now()
+    let cont: Vec<u32> = Vec.with_capacity(forced.len() + opts.steps)
+    if opts.force_set {
+        for i in 0..forced.len() {
+            let tid: u32 = forced[i]
+            cont.push(tid)
+            let l2: Vec<f32> = forward_token(model, mut st, tid)
+            push_logits_bytes(mut bytes, l2.view_of())
+            for j in 0..nv { last[j] = l2[j] }
+        }
+    } else if opts.steps > 0u64 {
+        let cur: Vec<f32> = last.slice(0, nv)
+        for s in 0..opts.steps {
+            let (ai, _) = argmax_f32(cur.view_of())
+            let tid: u32 = ai.to_u32()
+            cont.push(tid)
+            let l2: Vec<f32> = forward_token(model, mut st, tid)
+            push_logits_bytes(mut bytes, l2.view_of())
+            for j in 0..nv { last[j] = l2[j] }
+            cur = l2
+        }
+    }
+    let t_end: u64 = std.sys.Clock.now()
+    let (amax, vmax) = argmax_f32(last.view_of())
+    let top_res: (Vec<u32>, Vec<f32>) = if opts.top > 0u64 {
+        top_k_f32(last.view_of(), opts.top)
+    } else {
+        (Vec.new(), Vec.new())
+    }
+    let top_ids: Vec<u32> = top_res.0
+    let top_vals: Vec<f32> = top_res.1
+    let data: Vec<u8> = std.bytes.Bytes.into_vec(move bytes)
+    let wrote: bool = try {
+        std.sys.Fs.write_atomic(opts.out, data.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("qwen4blood logits: failed to write ${opts.out}")
+            false
+        }
+    }
+    if !wrote {
+        let Model4 { store, cfg: _, gpu: _ } = move model
+        close(move store)
+        return 1
+    }
+    let n_pos: u64 = (if opts.positions_all { nt } else { 1u64 }) + cont.len()
+    let tops: str = "["
+    for i in 0..top_ids.len() {
+        if i > 0 { tops.push(", ") }
+        tops.push("{\"id\": ")
+        tops.push_u64(top_ids[i].to_u64())
+        tops.push(", \"logit\": ${top_vals[i]}}")
+    }
+    tops.push("]")
+    let prefill_ms: f32 = (t_pf1 - t_pf0).to_f32() / 1000000.0
+    let rest_ms: f32 = (t_end - t_pf1).to_f32() / 1000000.0
+    let gpu_ms: f32 = (t1 - t0).to_f32() / 1000000.0
+    let posname: str = if opts.positions_all { "all" } else { "last" }
+    let summary: str = "{\"out\": \"${opts.out}\", \"n_vocab\": $nv, \"n_positions\": $n_pos, \"positions\": \"$posname\", \"prompt_tokens\": $nt, \"prompt_ids\": ${ids_json(prompt_ids.view_of())}, \"continuation_ids\": ${ids_json(cont.view_of())}, \"gpu_bytes\": $gpu_bytes, \"gpu_ms\": $gpu_ms, \"prefill_ms\": $prefill_ms, \"after_ms\": $rest_ms, \"argmax\": $amax, \"max_logit\": $vmax, \"top\": ${tops}}"
+    let sidecar: str = "${opts.out}.json"
+    let sb: Vec<u8> = std.bytes.of_str(summary)
+    let side_ok: bool = try {
+        std.sys.Fs.write_atomic(sidecar, sb.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("qwen4blood logits: warning: failed to write $sidecar")
+            false
+        }
+    }
+    let _ = side_ok
+    emit(summary)
+    emit("\n")
+    let Model4 { store, cfg: _, gpu: _ } = move model
+    close(move store)
+    0
+}
+
+priv fn run_tok(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let opts: TokOpts = match parse_tok(args) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("qwen4blood tok: $msg")
+            return 2
+        }
+    }
+    let dir: str = resolve_model_dir(opts.model_dir)
+    let shard: str = match find_first_shard(dir) {
+        .Some(p) => move p,
+        .None => {
+            std.sys.Stdio.eprintln("qwen4blood tok: no .gguf shards in $dir")
+            return 1
+        }
+    }
+    let tok: Tokenizer = try {
+        load_tokenizer(shard)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("qwen4blood tok: failed to load tokenizer from $shard")
+            return 1
+        }
+    }
+    let ids: Vec<u32> = t_encode(tok, opts.text)
+    emit(ids_json(ids.view_of()))
+    emit("\n")
+    0
+}
+
+priv fn run_info(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let opts: InfoOpts = match parse_info(args) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("qwen4blood info: $msg")
+            return 2
+        }
+    }
+    let dir: str = resolve_model_dir(opts.model_dir)
+    let shard: str = match find_first_shard(dir) {
+        .Some(p) => move p,
+        .None => {
+            std.sys.Stdio.eprintln("qwen4blood info: no .gguf shards in $dir")
+            return 1
+        }
+    }
+    let hp: HParams = try {
+        load_file(shard)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("qwen4blood info: failed to read $shard")
+            return 1
+        }
+    }
+    emit("model_dir: $dir\n")
+    emit("shard: $shard\n")
+    emit("n_layer: ${hp.n_layer}\n")
+    emit("n_layer_all: ${hp.n_layer_all}\n")
+    emit("n_embd: ${hp.n_embd}\n")
+    emit("n_vocab: ${hp.n_vocab}\n")
+    emit("n_head: ${hp.n_head}\n")
+    emit("n_head_kv: ${hp.n_head_kv}\n")
+    emit("n_expert: ${hp.n_expert}\n")
+    emit("n_expert_used: ${hp.n_expert_used}\n")
+    emit("n_attn_layers: ${hp.n_attn_layers()}\n")
+    emit("n_recr_layers: ${hp.n_recr_layers()}\n")
+    emit("rope_freq_base: ${hp.rope_freq_base}\n")
+    0
+}
+
+priv fn run_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, Qk, std.tasks.Tasks } {
+    let opts: ServeOpts = match parse_serve(args) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("qwen4blood serve: $msg")
+            return 2
+        }
+    }
+    let dir: str = resolve_model_dir(opts.model_dir)
+    let shard: str = match find_first_shard(dir) {
+        .Some(p) => move p,
+        .None => {
+            std.sys.Stdio.eprintln("qwen4blood serve: no .gguf shards in $dir")
+            return 1
+        }
+    }
+    let tok: Tokenizer = try {
+        load_tokenizer(shard)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("qwen4blood serve: failed to load tokenizer from $shard")
+            return 1
+        }
+    }
+    let model: Model4 = try {
+        load(dir)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("qwen4blood serve: failed to load model from $dir")
+            return 1
+        }
+    }
+    let cfg: HParams = model.cfg
+    let budget: u64 = if opts.gpu_auto { gpu_auto_bytes() } else { opts.gpu_mb * 1048576u64 }
+    let gpu_bytes: u64 = gpu_enable(mut model, budget)
+    let _ = gpu_bytes
+    let port: u16 = opts.port
+    std.sys.Stdio.eprintln("qwen4blood serve: listening on http://127.0.0.1:$port")
+    let ok: bool = try {
+        provide { RealEngine(EngineCore { model: move model, tok: move tok, cfg: cfg }), ServerApp } {
+            serve(port)?
+        }
+        true
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("qwen4blood serve: server failed")
+            false
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, Qk, std.tasks.Tasks } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0 {
+        emit(USAGE)
+        return 2
+    }
+    let cmd: str = args[0]
+    let rest: Vec<str> = args.slice(1, args.len())
+    if cmd == "gen" {
+        run_gen(rest)
+    } else if cmd == "logits" {
+        run_logits(rest)
+    } else if cmd == "tok" {
+        run_tok(rest)
+    } else if cmd == "info" {
+        run_info(rest)
+    } else if cmd == "serve" {
+        run_serve(rest)
+    } else if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        emit(USAGE)
+        0
+    } else {
+        std.sys.Stdio.eprintln("qwen4blood: unknown subcommand $cmd")
+        emit(USAGE)
+        2
+    }
+}
+
+priv struct EngineCore {
+    model: Model4,
+    tok: Tokenizer,
+    cfg: HParams,
+}
+
+priv fn close_core(move c: EngineCore) {
+    let EngineCore { model, tok: _, cfg: _ } = move c
+    close_model4(move model)
+}
+
+priv fn close_lock(move l: std.sync.Mutex<EngineCore>) {
+    let c: EngineCore = std.sync.Mutex.into_inner(move l)
+    close_core(move c)
+}
+
+priv layer RealEngine(move core: EngineCore): Engine needs { Qk, std.tasks.Tasks, std.sys.Clock } {
+    let lock: std.sync.Mutex<EngineCore> = std.sync.Mutex.new(move core)
+    defer close_lock(move lock)
+
+    fn tokenize(text: str) -> Vec<u32> {
+        lock.with { c => t_encode(c.tok, text) }
+    }
+
+    fn decode(ids: [u32]) -> str {
+        lock.with { c => t_decode(c.tok, ids) }
+    }
+
+    fn chat_prompt(messages: [ChatMessage]) -> str {
+        lock.with { c => {
+            let msgs: Vec<ChatMessage> = Vec.new()
+            for m in messages {
+                msgs.push(ChatMessage { role: m.role.clone(), content: m.content.clone() })
+            }
+            let json_text: str = std.json.encode(ChatTemplateInput { messages: msgs })
+            t_apply_chat(c.tok, json_text)
+        } }
+    }
+
+    fn complete(req: GenRequest) -> GenResult {
+        lock.with { mut c => {
+            let scfg: SampleConfig = SampleConfig {
+                greedy: req.greedy,
+                temperature: req.temperature,
+                top_k: req.top_k,
+                top_p: req.top_p,
+                min_p: req.min_p,
+                seed: req.seed,
+                stop_eos: req.stop_eos,
+            }
+            if req.greedy {
+                let lr: MtpResult = generate_lookup(c.model, c.cfg, c.tok, req.prompt, req.max_tokens, scfg, LOOKUP_K_DEFAULT)
+                let text: str = lr.text
+                let n_out: u64 = lr.tokens.len()
+                let pt: u64 = lr.prompt_tokens
+                let finish: str = lr.finish_reason
+                GenResult {
+                    text: text,
+                    prompt_tokens: pt,
+                    completion_tokens: n_out,
+                    finish_reason: finish,
+                }
+            } else {
+                let out: GenOutput = generate(c.model, c.cfg, c.tok, req.prompt, req.max_tokens, scfg, false)
+                let text: str = out.text
+                let n_out: u64 = out.tokens.len()
+                let pt: u64 = out.prompt_tokens
+                let finish: str = out.finish_reason
+                GenResult {
+                    text: text,
+                    prompt_tokens: pt,
+                    completion_tokens: n_out,
+                    finish_reason: finish,
+                }
+            }
+        } }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Qk } {
+            run()
+        }
+    }
+}
+
+test "gen parser defaults lookup on for greedy and allows opt out" {
+    match (parse_gen(["--prompt", "hi", "--greedy"])) {
+        .Ok(o) => {
+            assert o.lookup
+            assert !o.lookup_explicit
+            assert o.lookup_k == 6u64
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+    match (parse_gen(["--prompt", "hi", "--greedy", "--no-lookup"])) {
+        .Ok(o) => {
+            assert !o.lookup
+            assert o.lookup_explicit
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+    match (parse_gen(["--prompt", "hi", "--greedy", "--mtp"])) {
+        .Ok(o) => {
+            assert o.mtp
+            assert o.lookup
+            assert !o.lookup_explicit
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+    match (parse_gen(["--prompt", "hi", "--greedy", "--lookup-k", "8"])) {
+        .Ok(o) => {
+            assert o.lookup
+            assert o.lookup_explicit
+            assert o.lookup_k == 8u64
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}

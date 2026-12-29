@@ -1,0 +1,273 @@
+namespace qwen4blood
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    F32,
+    F16,
+    BF16,
+    Q8_0,
+    Q4_K,
+    Q5_K,
+    Q6_K,
+    IQ4_XS,
+    IQ4_NL,
+}
+
+pub fn kind_of(ggml_type: u32) -> Option<Kind> {
+    match ggml_type {
+        0 => .Some(.F32),
+        1 => .Some(.F16),
+        8 => .Some(.Q8_0),
+        12 => .Some(.Q4_K),
+        13 => .Some(.Q5_K),
+        14 => .Some(.Q6_K),
+        20 => .Some(.IQ4_NL),
+        23 => .Some(.IQ4_XS),
+        30 => .Some(.BF16),
+        _ => .None,
+    }
+}
+
+pub fn block_elems(k: Kind) -> u64 {
+    match k {
+        .F32 | .F16 | .BF16 => 1,
+        .Q8_0 | .IQ4_NL => 32,
+        .Q4_K | .Q5_K | .Q6_K | .IQ4_XS => 256,
+    }
+}
+
+pub fn block_bytes(k: Kind) -> u64 {
+    match k {
+        .F32 => 4,
+        .F16 | .BF16 => 2,
+        .Q8_0 => 34,
+        .IQ4_NL => 18,
+        .Q4_K => 144,
+        .Q5_K => 176,
+        .Q6_K => 210,
+        .IQ4_XS => 136,
+    }
+}
+
+pub fn row_elems(k: Kind, bytes: u64) -> u64 {
+    let bb = block_bytes(k)
+    (bytes / bb) * block_elems(k)
+}
+
+pub fn dequant_row(k: Kind, row: [u8], mut out: [f32]) -> bool {
+    let bb = block_bytes(k)
+    let be = block_elems(k)
+    if row.len() % bb != 0 {
+        return false
+    }
+    let nb = row.len() / bb
+    if out.len() != nb * be {
+        return false
+    }
+    match k {
+        .F32 => qnt_dq_f32(row, mut out),
+        .F16 => qnt_dq_f16(row, mut out),
+        .BF16 => qnt_dq_bf16(row, mut out),
+        .Q8_0 => qnt_dq_q8_0(row, mut out),
+        .Q4_K => qnt_dq_q4_k(row, mut out),
+        .Q5_K => qnt_dq_q5_k(row, mut out),
+        .Q6_K => qnt_dq_q6_k(row, mut out),
+        .IQ4_XS => qnt_dq_iq4_xs(row, mut out),
+        .IQ4_NL => qnt_dq_iq4_nl(row, mut out),
+    }
+    true
+}
+
+priv fn qnt_read_f16(row: [u8], off: u64) -> f32 {
+    std.f16.from_bits(std.bytes.load_u16_le(row, off)).to_f32()
+}
+
+priv fn qnt_dq_f32(row: [u8], mut out: [f32]) {
+    for i in 0..out.len() {
+        out[i] = std.f32.from_bits(std.bytes.load_u32_le(row, i * 4))
+    }
+}
+
+priv fn qnt_dq_f16(row: [u8], mut out: [f32]) {
+    for i in 0..out.len() {
+        out[i] = qnt_read_f16(row, i * 2)
+    }
+}
+
+priv fn qnt_dq_bf16(row: [u8], mut out: [f32]) {
+    for i in 0..out.len() {
+        let bits = std.bytes.load_u16_le(row, i * 2).to_u32() << 16
+        out[i] = std.f32.from_bits(bits)
+    }
+}
+
+priv fn qnt_dq_q8_0(row: [u8], mut out: [f32]) {
+    let nb = row.len() / 34
+    for b in 0..nb {
+        let base = b * 34
+        let d = qnt_read_f16(row, base)
+        for j in 0..32 {
+            let q = row[base + 2 + j].to_i8().to_f32()
+            out[b * 32 + j] = d * q
+        }
+    }
+}
+
+priv fn qnt_scale_min_k4(j: u64, scales: [u8], base: u64) -> (u64, u64) {
+    if j < 4 {
+        let sc = scales[base + j] & 63
+        let mn = scales[base + j + 4] & 63
+        return (sc.to_u64(), mn.to_u64())
+    }
+    let lo_sc = scales[base + j + 4] & 0xF
+    let hi_sc = scales[base + j - 4] >> 6
+    let lo_mn = scales[base + j + 4] >> 4
+    let hi_mn = scales[base + j] >> 6
+    ((lo_sc | (hi_sc << 4)).to_u64(), (lo_mn | (hi_mn << 4)).to_u64())
+}
+
+priv fn qnt_dq_q4_k(row: [u8], mut out: [f32]) {
+    let nb = row.len() / 144
+    for b in 0..nb {
+        let base = b * 144
+        let d = qnt_read_f16(row, base)
+        let dmin = qnt_read_f16(row, base + 2)
+        let qbase = base + 16
+        let obase = b * 256
+        let sidx: u64 = 0
+        let j: u64 = 0
+        while j < 256 {
+            let (sc1, m1) = qnt_scale_min_k4(sidx, row, base + 4)
+            let (sc2, m2) = qnt_scale_min_k4(sidx + 1, row, base + 4)
+            let d1 = d * sc1.to_f32()
+            let mm1 = dmin * m1.to_f32()
+            let d2 = d * sc2.to_f32()
+            let mm2 = dmin * m2.to_f32()
+            let qoff = qbase + (j / 64) * 32
+            for l in 0..32 {
+                let q = row[qoff + l]
+                out[obase + j + l] = d1 * (q & 0xF).to_f32() - mm1
+                out[obase + j + 32 + l] = d2 * (q >> 4).to_f32() - mm2
+            }
+            j += 64
+            sidx += 2
+        }
+    }
+}
+
+priv fn qnt_dq_q5_k(row: [u8], mut out: [f32]) {
+    let nb = row.len() / 176
+    for b in 0..nb {
+        let base = b * 176
+        let d = qnt_read_f16(row, base)
+        let dmin = qnt_read_f16(row, base + 2)
+        let qhbase = base + 16
+        let qlbase = base + 48
+        let obase = b * 256
+        let sidx: u64 = 0
+        let j: u64 = 0
+        let u1: u8 = 1
+        let u2: u8 = 2
+        while j < 256 {
+            let (sc1, m1) = qnt_scale_min_k4(sidx, row, base + 4)
+            let (sc2, m2) = qnt_scale_min_k4(sidx + 1, row, base + 4)
+            let d1 = d * sc1.to_f32()
+            let mm1 = dmin * m1.to_f32()
+            let d2 = d * sc2.to_f32()
+            let mm2 = dmin * m2.to_f32()
+            let qoff = qlbase + (j / 64) * 32
+            for l in 0..32 {
+                let ql = row[qoff + l]
+                let qh = row[qhbase + l]
+                let hi1: u64 = if (qh & u1) != 0 { 16 } else { 0 }
+                let hi2: u64 = if (qh & u2) != 0 { 16 } else { 0 }
+                let v1 = ((ql & 0xF).to_u64() + hi1).to_f32()
+                let v2 = ((ql >> 4).to_u64() + hi2).to_f32()
+                out[obase + j + l] = d1 * v1 - mm1
+                out[obase + j + 32 + l] = d2 * v2 - mm2
+            }
+            j += 64
+            sidx += 2
+            u1 = u1 << 2
+            u2 = u2 << 2
+        }
+    }
+}
+
+priv fn qnt_dq_q6_k(row: [u8], mut out: [f32]) {
+    let nb = row.len() / 210
+    for b in 0..nb {
+        let base = b * 210
+        let d = qnt_read_f16(row, base + 208)
+        let obase = b * 256
+        for chunk in 0..2 {
+            let qlbase = base + chunk * 64
+            let qhbase = base + 128 + chunk * 32
+            let scbase = base + 192 + chunk * 8
+            let ybase = obase + chunk * 128
+            for l in 0..32 {
+                let is = l / 16
+                let ql0 = row[qlbase + l]
+                let ql1 = row[qlbase + 32 + l]
+                let qh = row[qhbase + l]
+                let q1 = ((ql0 & 0xF).to_u64() | (((qh >> 0) & 3).to_u64() << 4)).to_i64() - 32
+                let q2 = ((ql1 & 0xF).to_u64() | (((qh >> 2) & 3).to_u64() << 4)).to_i64() - 32
+                let q3 = ((ql0 >> 4).to_u64() | (((qh >> 4) & 3).to_u64() << 4)).to_i64() - 32
+                let q4 = ((ql1 >> 4).to_u64() | (((qh >> 6) & 3).to_u64() << 4)).to_i64() - 32
+                let s1 = row[scbase + is].to_i8().to_f32()
+                let s2 = row[scbase + is + 2].to_i8().to_f32()
+                let s3 = row[scbase + is + 4].to_i8().to_f32()
+                let s4 = row[scbase + is + 6].to_i8().to_f32()
+                out[ybase + l] = d * s1 * q1.to_f32()
+                out[ybase + l + 32] = d * s2 * q2.to_f32()
+                out[ybase + l + 64] = d * s3 * q3.to_f32()
+                out[ybase + l + 96] = d * s4 * q4.to_f32()
+            }
+        }
+    }
+}
+
+priv fn qnt_iq4nl_value(idx: u64) -> f32 {
+    let kv: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+    kv[idx].to_f32()
+}
+
+priv fn qnt_dq_iq4_nl(row: [u8], mut out: [f32]) {
+    let nb = row.len() / 18
+    for b in 0..nb {
+        let base = b * 18
+        let d = qnt_read_f16(row, base)
+        let obase = b * 32
+        for j in 0..16 {
+            let q = row[base + 2 + j]
+            out[obase + j] = d * qnt_iq4nl_value((q & 0xF).to_u64())
+            out[obase + j + 16] = d * qnt_iq4nl_value((q >> 4).to_u64())
+        }
+    }
+}
+
+priv fn qnt_dq_iq4_xs(row: [u8], mut out: [f32]) {
+    let nb = row.len() / 136
+    for b in 0..nb {
+        let base = b * 136
+        let d = qnt_read_f16(row, base)
+        let scales_h = std.bytes.load_u16_le(row, base + 2).to_u64()
+        let slbase = base + 4
+        let qsbase = base + 8
+        let obase = b * 256
+        for ib in 0..8 {
+            let sl = row[slbase + ib / 2]
+            let lo = if ib % 2 == 0 { sl & 0xF } else { sl >> 4 }
+            let hi = ((scales_h >> (2 * ib)) & 3) << 4
+            let ls = lo.to_u64() | hi
+            let dl = d * (ls.to_i64() - 32).to_f32()
+            let qoff = qsbase + ib * 16
+            let yoff = obase + ib * 32
+            for j in 0..16 {
+                let q = row[qoff + j]
+                out[yoff + j] = dl * qnt_iq4nl_value((q & 0xF).to_u64())
+                out[yoff + j + 16] = dl * qnt_iq4nl_value((q >> 4).to_u64())
+            }
+        }
+    }
+}

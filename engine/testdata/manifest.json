@@ -1,0 +1,213 @@
+{
+  "rows": [
+    0,
+    1,
+    7
+  ],
+  "kinds": [
+    {
+      "kind": "F32",
+      "ggml_type": 0,
+      "tensor": "blk.0.ffn_gate_inp.weight",
+      "shard": 1,
+      "ne0": 2048,
+      "nrows": 3,
+      "row_indices": [
+        0,
+        1,
+        7
+      ],
+      "block_elems": 1,
+      "block_bytes": 4,
+      "row_bytes": 8192,
+      "raw_file": "f32.raw",
+      "f32_file": "f32.f32"
+    },
+    {
+      "kind": "F16",
+      "ggml_type": 1,
+      "tensor": "blk.1.ple_conv1d.weight",
+      "shard": 1,
+      "ne0": 4,
+      "nrows": 3,
+      "row_indices": [
+        0,
+        1,
+        7
+      ],
+      "block_elems": 1,
+      "block_bytes": 2,
+      "row_bytes": 8,
+      "raw_file": "f16.raw",
+      "f32_file": "f16.f32"
+    },
+    {
+      "kind": "BF16",
+      "ggml_type": 30,
+      "tensor": "blk.1.ple_key.weight",
+      "shard": 1,
+      "ne0": 2048,
+      "nrows": 3,
+      "row_indices": [
+        0,
+        1,
+        7
+      ],
+      "block_elems": 1,
+      "block_bytes": 2,
+      "row_bytes": 4096,
+      "raw_file": "bf16.raw",
+      "f32_file": "bf16.f32"
+    },
+    {
+      "kind": "Q8_0",
+      "ggml_type": 8,
+      "tensor": "blk.0.ssm_beta_alpha.weight",
+      "shard": 1,
+      "ne0": 2048,
+      "nrows": 3,
+      "row_indices": [
+        0,
+        1,
+        7
+      ],
+      "block_elems": 32,
+      "block_bytes": 34,
+      "row_bytes": 2176,
+      "raw_file": "q8_0.raw",
+      "f32_file": "q8_0.f32"
+    },
+    {
+      "kind": "Q4_K",
+      "ggml_type": 12,
+      "tensor": "blk.0.ffn_down_exps.weight",
+      "shard": 1,
+      "ne0": 512,
+      "nrows": 3,
+      "row_indices": [
+        0,
+        1,
+        7
+      ],
+      "block_elems": 256,
+      "block_bytes": 144,
+      "row_bytes": 288,
+      "raw_file": "q4_k.raw",
+      "f32_file": "q4_k.f32"
+    },
+    {
+      "kind": "Q5_K",
+      "ggml_type": 13,
+      "tensor": "blk.0.attn_qkv_gate.weight",
+      "shard": 1,
+      "ne0": 2048,
+      "nrows": 3,
+      "row_indices": [
+        0,
+        1,
+        7
+      ],
+      "block_elems": 256,
+      "block_bytes": 176,
+      "row_bytes": 1408,
+      "raw_file": "q5_k.raw",
+      "f32_file": "q5_k.f32"
+    },
+    {
+      "kind": "Q6_K",
+      "ggml_type": 14,
+      "tensor": "blk.0.hc_attn_up.weight",
+      "shard": 1,
+      "ne0": 256,
+      "nrows": 3,
+      "row_indices": [
+        0,
+        1,
+        7
+      ],
+      "block_elems": 256,
+      "block_bytes": 210,
+      "row_bytes": 210,
+      "raw_file": "q6_k.raw",
+      "f32_file": "q6_k.f32"
+    },
+    {
+      "kind": "IQ4_XS",
+      "ggml_type": 23,
+      "tensor": "blk.0.ffn_gate_exps.weight",
+      "shard": 1,
+      "ne0": 2048,
+      "nrows": 3,
+      "row_indices": [
+        0,
+        1,
+        7
+      ],
+      "block_elems": 256,
+      "block_bytes": 136,
+      "row_bytes": 1088,
+      "raw_file": "iq4_xs.raw",
+      "f32_file": "iq4_xs.f32"
+    },
+    {
+      "kind": "IQ4_NL",
+      "ggml_type": 20,
+      "tensor": "per_layer_token_embd.weight",
+      "shard": 2,
+      "ne0": 128,
+      "nrows": 3,
+      "row_indices": [
+        0,
+        1,
+        7
+      ],
+      "block_elems": 32,
+      "block_bytes": 18,
+      "row_bytes": 72,
+      "raw_file": "iq4_nl.raw",
+      "f32_file": "iq4_nl.f32"
+    }
+  ],
+  "shards": [
+    {
+      "name": "fixture-00001-of-00002.gguf",
+      "tensors": [
+        {
+          "name": "blk.0.ffn_down_exps.weight",
+          "kind": "Q4_K",
+          "ne0": 512,
+          "rows": 3
+        },
+        {
+          "name": "blk.0.ssm_beta_alpha.weight",
+          "kind": "Q8_0",
+          "ne0": 2048,
+          "rows": 3
+        },
+        {
+          "name": "blk.1.ple_conv1d.weight",
+          "kind": "F16",
+          "ne0": 4,
+          "rows": 3
+        },
+        {
+          "name": "blk.0.hc_attn_up.weight",
+          "kind": "Q6_K",
+          "ne0": 256,
+          "rows": 3
+        }
+      ]
+    },
+    {
+      "name": "fixture-00002-of-00002.gguf",
+      "tensors": [
+        {
+          "name": "per_layer_token_embd.weight",
+          "kind": "IQ4_NL",
+          "ne0": 128,
+          "rows": 3
+        }
+      ]
+    }
+  ]
+}

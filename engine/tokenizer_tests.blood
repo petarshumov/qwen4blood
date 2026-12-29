@@ -1,0 +1,461 @@
+namespace qwen4blood
+
+priv fn tokenizer_tests_model_dir() -> str needs { std.sys.Env } {
+    let home: str = std.os.env("HOME") ?? "."
+    let dir: str = std.os.env("Q4B_MODEL_DIR") ?? "$home/models/qwen4/UD-IQ4_XS"
+    if dir.is_empty() { "$home/models/qwen4/UD-IQ4_XS" } else { dir }
+}
+
+priv fn tok_test_load(path: str) -> Option<Tokenizer> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read_regular_bounded(path, 16777216) catch {
+        _ => return .None
+    }
+    try {
+        let tk = Tokenizer.load(b.view_of())?
+        .Some(tk)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn tok_ids_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tok_collect_ids(a: std.json.Cursor) -> Vec<u32> fails { std.json.Bad } {
+    let out: Vec<u32> = []
+    let ac: std.json.Cursor = a
+    loop {
+        let el: Option<std.json.Cursor> = ac.next_elem()?
+        let .Some(v) = el else {
+            break
+        }
+        let n: u64 = v.as_u64()?
+        out.push(n.to_u32())
+    }
+    out
+}
+
+priv fn tok_case_array(src: [u8]) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    if root.get_field("cases")? is .Some(c) {
+        .Some(c)
+    } else {
+        .None
+    }
+}
+
+test "tokenizer fixture loads metadata from synthetic gguf" {
+    provide { std.sys.SystemFs } {
+        let .Some(t) = tok_test_load("testdata/tok_tiny.gguf") else {
+            assert false
+            return
+        }
+        assert t.vocab_size() == 285
+        assert t.eos_id() == 279
+        assert t.pad_id() == 277
+        assert !t.add_bos()
+        assert !t.add_eos()
+        assert t.token_text(0) == .Some("Ā")
+        assert t.token_text(33) == .Some("!")
+        assert t.token_text(256) == .Some("he")
+        assert t.token_to_id("hello") == .Some(260)
+        assert t.token_to_id("no_such_token_xyz") is .None
+        assert t.token_to_id("!") == .Some(33)
+        assert t.is_control(279)
+        assert t.is_control(277)
+        assert !t.is_control(10)
+        assert t.chat_template().len() == 11373
+        let bad = std.bytes.of_str("not a gguf")
+        let bad_ok: bool = try {
+            Tokenizer.load(bad.view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        assert !bad_ok
+    }
+}
+
+test "tokenizer encode and decode match tiny corpus fixture" {
+    provide { std.sys.SystemFs } {
+        let .Some(t) = tok_test_load("testdata/tok_tiny.gguf") else {
+            assert false
+            return
+        }
+        let b = std.sys.Fs.read_regular_bounded("testdata/tok_tiny_cases.json", 8388608) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let cases = try {
+            tok_case_array(b.view_of())?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let .Some(carr) = cases else {
+            assert false
+            return
+        }
+        let n: u64 = 0
+        let ac: std.json.Cursor = carr
+        loop {
+            let el: Option<std.json.Cursor> = ac.next_elem() catch {
+                _ => {
+                    assert false
+                    break
+                }
+            }
+            let .Some(item) = el else {
+                break
+            }
+            n += 1
+            let text_opt = item.opt_str("text") catch {
+                _ => .None
+            }
+            let ids_opt = item.get_field("ids") catch {
+                _ => .None
+            }
+            let dec_opt = item.opt_str("decode") catch {
+                _ => .None
+            }
+            let .Some(text) = text_opt else {
+                assert false
+                continue
+            }
+            let .Some(idsc) = ids_opt else {
+                assert false
+                continue
+            }
+            let want: Vec<u32> = tok_collect_ids(idsc) catch {
+                _ => []
+            }
+            let got: Vec<u32> = encode(t, text)
+            if !tok_ids_eq(got.view_of(), want.view_of()) {
+                dbg("tiny encode mismatch text=$text")
+                assert false
+            }
+            let back: str = decode(t, want.view_of())
+            let .Some(want_text) = dec_opt else {
+                assert false
+                continue
+            }
+            if back != want_text {
+                dbg("tiny decode mismatch text=$text back=$back")
+                assert false
+            }
+        }
+        assert n == 16
+    }
+}
+
+test "tokenizer pre_split matches reference split fixture" {
+    provide { std.sys.SystemFs } {
+        let b = std.sys.Fs.read_regular_bounded("testdata/tok_splits.json", 16777216) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let cases = try {
+            tok_case_array(b.view_of())?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let .Some(carr) = cases else {
+            assert false
+            return
+        }
+        let n: u64 = 0
+        let ac: std.json.Cursor = carr
+        loop {
+            let el: Option<std.json.Cursor> = ac.next_elem() catch {
+                _ => {
+                    assert false
+                    break
+                }
+            }
+            let .Some(item) = el else {
+                break
+            }
+            n += 1
+            let text_opt = item.opt_str("text") catch {
+                _ => .None
+            }
+            let pieces_opt = item.get_field("pieces") catch {
+                _ => .None
+            }
+            let .Some(text) = text_opt else {
+                assert false
+                continue
+            }
+            let .Some(pc) = pieces_opt else {
+                assert false
+                continue
+            }
+            let want: Vec<str> = []
+            let pac: std.json.Cursor = pc
+            loop {
+                let pel: Option<std.json.Cursor> = pac.next_elem() catch {
+                    _ => break
+                }
+                let .Some(pv) = pel else {
+                    break
+                }
+                let s_opt = pv.as_str() catch {
+                    _ => ""
+                }
+                want.push(s_opt)
+            }
+            let got: Vec<str> = pre_split(text)
+            if got.len() != want.len() {
+                dbg("split len mismatch text=$text got=${got.len()} want=${want.len()}")
+                assert false
+                continue
+            }
+            let bad: bool = false
+            for i in 0..got.len() {
+                if got[i] != want[i] {
+                    bad = true
+                }
+            }
+            if bad {
+                dbg("split piece mismatch text=$text got=$got want=$want")
+                assert false
+            }
+        }
+        assert n == 65
+    }
+}
+
+test "tokenizer apply_chat matches llama-server template fixture" {
+    provide { std.sys.SystemFs } {
+        let .Some(t) = tok_test_load("testdata/tok_tiny.gguf") else {
+            assert false
+            return
+        }
+        let b = std.sys.Fs.read_regular_bounded("testdata/tok_apply_chat.json", 8388608) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let cases = try {
+            tok_case_array(b.view_of())?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let .Some(carr) = cases else {
+            assert false
+            return
+        }
+        let n: u64 = 0
+        let ac: std.json.Cursor = carr
+        loop {
+            let el: Option<std.json.Cursor> = ac.next_elem() catch {
+                _ => {
+                    assert false
+                    break
+                }
+            }
+            let .Some(item) = el else {
+                break
+            }
+            n += 1
+            let name_opt = item.opt_str("name") catch {
+                _ => .None
+            }
+            let body_opt = item.opt_str("body") catch {
+                _ => .None
+            }
+            let prompt_opt = item.opt_str("prompt") catch {
+                _ => .None
+            }
+            let .Some(body) = body_opt else {
+                assert false
+                continue
+            }
+            let .Some(want) = prompt_opt else {
+                assert false
+                continue
+            }
+            let got: str = apply_chat(t, body)
+            if got != want {
+                let nm: str = name_opt ?? "?"
+                dbg("chat mismatch case=$nm got=$got")
+                dbg("chat mismatch want=$want")
+                assert false
+            }
+        }
+        assert n == 13
+    }
+}
+
+priv fn tok_check_corpus(t: Tokenizer, path: str, min_cases: u64) needs { std.sys.Fs, std.r#test.Asserts } {
+    let b = std.sys.Fs.read_regular_bounded(path, 67108864) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let cases = try {
+        tok_case_array(b.view_of())?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let .Some(carr) = cases else {
+        assert false
+        return
+    }
+    let n: u64 = 0
+    let ac: std.json.Cursor = carr
+    loop {
+        let el: Option<std.json.Cursor> = ac.next_elem() catch {
+            _ => {
+                assert false
+                break
+            }
+        }
+        let .Some(item) = el else {
+            break
+        }
+        n += 1
+        let name_opt = item.opt_str("name") catch {
+            _ => .None
+        }
+        let text_opt = item.opt_str("text") catch {
+            _ => .None
+        }
+        let ids_opt = item.get_field("ids") catch {
+            _ => .None
+        }
+        let .Some(text) = text_opt else {
+            assert false
+            continue
+        }
+        let .Some(idsc) = ids_opt else {
+            assert false
+            continue
+        }
+        let want: Vec<u32> = tok_collect_ids(idsc) catch {
+            _ => []
+        }
+        let got: Vec<u32> = encode(t, text)
+        if !tok_ids_eq(got.view_of(), want.view_of()) {
+            let nm: str = name_opt ?? "?"
+            dbg("encode mismatch file=$path case=$nm got_len=${got.len()} want_len=${want.len()}")
+            assert false
+        }
+        let back: str = decode(t, want.view_of())
+        if back != text {
+            let nm: str = name_opt ?? "?"
+            dbg("decode mismatch file=$path case=$nm")
+            assert false
+        }
+    }
+    assert n >= min_cases
+}
+
+test "tokenizer full-vocab parity against llama-server corpus" {
+    provide { std.sys.SystemFs } {
+        let path: str = "/tmp/qwen4-tok-header.gguf"
+        let exists = std.sys.Fs.exists(path) catch {
+            _ => false
+        }
+        if !exists {
+            return
+        }
+        let hb = std.sys.Fs.read_regular_bounded(path, 16777216) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let t: Tokenizer = try {
+            Tokenizer.load(hb.view_of())?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert t.vocab_size() == 248320
+        assert t.eos_id() == 248046
+        assert t.pad_id() == 248044
+        tok_check_corpus(t, "testdata/tok_corpus.json", 51)
+        let stress_exists = std.sys.Fs.exists("testdata/tok_stress.json") catch {
+            _ => false
+        }
+        if stress_exists {
+            tok_check_corpus(t, "testdata/tok_stress.json", 1)
+        }
+    }
+}
+
+test "tokenizer apply_chat accepts bare message array and rejects bad json" {
+    provide { std.sys.SystemFs } {
+        let .Some(t) = tok_test_load("testdata/tok_tiny.gguf") else {
+            assert false
+            return
+        }
+        let wrapped: str = apply_chat(t, "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello there\"}]}")
+        let bare: str = apply_chat(t, "[{\"role\":\"user\",\"content\":\"Hello there\"}]")
+        assert wrapped.len() == 130
+        assert bare == wrapped
+        let gen_off: str = apply_chat(t, "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello there\"}],\"add_generation_prompt\":false}")
+        assert gen_off.len() == 101
+        assert apply_chat(t, "not json") == ""
+        assert apply_chat(t, "{\"messages\":\"x\"}") == ""
+        assert apply_chat(t, "") == ""
+    }
+}
+
+test "tokenizer load_file reads real shard header on model" {
+    provide { std.sys.Host } {
+        let dir: str = tokenizer_tests_model_dir()
+        let path: str = "$dir/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+        let exists = std.sys.Fs.exists(path) catch {
+            _ => false
+        }
+        if !exists {
+            return
+        }
+        let t: Tokenizer = try {
+            Tokenizer.load_file(path)?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert t.vocab_size() == 248320
+        assert t.eos_id() == 248046
+        assert t.pad_id() == 248044
+        assert t.chat_template().len() == 11373
+        let text: str = "The quick brown fox\n"
+        let ids: Vec<u32> = encode(t, text)
+        assert ids.len() > 0
+        assert decode(t, ids.view_of()) == text
+    }
+}

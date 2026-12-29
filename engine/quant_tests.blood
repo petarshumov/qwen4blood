@@ -1,0 +1,107 @@
+namespace qwen4blood
+
+priv fn qt_abs(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn qt_check_kind(k: Kind, raw_file: str, f32_file: str) -> u64 needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(raw_file) catch { std.sys.IoError { .. } => return 99 }
+    let exp = std.sys.Fs.read(f32_file) catch { std.sys.IoError { .. } => return 99 }
+    let nrows: u64 = 3
+    let rawv = raw.view_of()
+    let expv = exp.view_of()
+    if rawv.len() % nrows != 0 {
+        return 98
+    }
+    let row_len = rawv.len() / nrows
+    let nel = row_len / block_bytes(k) * block_elems(k)
+    if expv.len() != nrows * nel * 4 {
+        return 97
+    }
+    let bad: u64 = 0
+    for r in 0..nrows {
+        let row = rawv[r * row_len..(r + 1) * row_len]
+        let out = Vec.filled<f32>(nel, 0.0)
+        let ok = dequant_row(k, row, mut out.view_of_mut())
+        if !ok {
+            return 96
+        }
+        let ov = out.view_of()
+        for i in 0..nel {
+            let e = std.f32.from_bits(std.bytes.load_u32_le(expv, (r * nel + i) * 4))
+            let d = qt_abs(ov[i] - e)
+            let tol = 1e-6 * (qt_abs(e) + 1.0)
+            if !(d <= tol) {
+                bad += 1
+            }
+        }
+    }
+    bad
+}
+
+test "kind_of maps the model ggml type ids" {
+    assert kind_of(0) is .Some(.F32)
+    assert kind_of(1) is .Some(.F16)
+    assert kind_of(8) is .Some(.Q8_0)
+    assert kind_of(12) is .Some(.Q4_K)
+    assert kind_of(13) is .Some(.Q5_K)
+    assert kind_of(14) is .Some(.Q6_K)
+    assert kind_of(20) is .Some(.IQ4_NL)
+    assert kind_of(23) is .Some(.IQ4_XS)
+    assert kind_of(30) is .Some(.BF16)
+    assert kind_of(2) is .None
+    assert kind_of(15) is .None
+    assert kind_of(99) is .None
+}
+
+test "block geometry matches ggml" {
+    assert block_elems(.F32) == 1
+    assert block_bytes(.F32) == 4
+    assert block_elems(.F16) == 1
+    assert block_bytes(.F16) == 2
+    assert block_elems(.BF16) == 1
+    assert block_bytes(.BF16) == 2
+    assert block_elems(.Q8_0) == 32
+    assert block_bytes(.Q8_0) == 34
+    assert block_elems(.IQ4_NL) == 32
+    assert block_bytes(.IQ4_NL) == 18
+    assert block_elems(.Q4_K) == 256
+    assert block_bytes(.Q4_K) == 144
+    assert block_elems(.Q5_K) == 256
+    assert block_bytes(.Q5_K) == 176
+    assert block_elems(.Q6_K) == 256
+    assert block_bytes(.Q6_K) == 210
+    assert block_elems(.IQ4_XS) == 256
+    assert block_bytes(.IQ4_XS) == 136
+    assert row_elems(.Q8_0, 34) == 32
+    assert row_elems(.Q4_K, 288) == 512
+}
+
+test "dequant_row rejects wrong block and output lengths" {
+    let row = Vec.filled<u8>(34, 0)
+    let out = Vec.filled<f32>(32, 0.0)
+    assert dequant_row(.Q8_0, row.view_of(), mut out.view_of_mut())
+    assert !dequant_row(.Q8_0, row.view_of()[0..33], mut out.view_of_mut())
+    let out2 = Vec.filled<f32>(31, 0.0)
+    assert !dequant_row(.Q8_0, row.view_of(), mut out2.view_of_mut())
+    let rowk = Vec.filled<u8>(144, 0)
+    let outk = Vec.filled<f32>(256, 0.0)
+    assert dequant_row(.Q4_K, rowk.view_of(), mut outk.view_of_mut())
+    let outbad = Vec.filled<f32>(255, 0.0)
+    assert !dequant_row(.Q4_K, rowk.view_of(), mut outbad.view_of_mut())
+    assert !dequant_row(.Q4_K, rowk.view_of()[0..143], mut outk.view_of_mut())
+}
+
+test "dequant_row matches gguf-py on real model rows" {
+    provide { std.sys.Host } {
+        assert qt_check_kind(.F32, "testdata/f32.raw", "testdata/f32.f32") == 0
+        assert qt_check_kind(.F16, "testdata/f16.raw", "testdata/f16.f32") == 0
+        assert qt_check_kind(.BF16, "testdata/bf16.raw", "testdata/bf16.f32") == 0
+        assert qt_check_kind(.Q8_0, "testdata/q8_0.raw", "testdata/q8_0.f32") == 0
+        assert qt_check_kind(.Q4_K, "testdata/q4_k.raw", "testdata/q4_k.f32") == 0
+        assert qt_check_kind(.Q5_K, "testdata/q5_k.raw", "testdata/q5_k.f32") == 0
+        assert qt_check_kind(.Q6_K, "testdata/q6_k.raw", "testdata/q6_k.f32") == 0
+        assert qt_check_kind(.IQ4_XS, "testdata/iq4_xs.raw", "testdata/iq4_xs.f32") == 0
+        assert qt_check_kind(.IQ4_NL, "testdata/iq4_nl.raw", "testdata/iq4_nl.f32") == 0
+    }
+}

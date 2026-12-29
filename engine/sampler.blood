@@ -1,0 +1,161 @@
+namespace qwen4blood
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SampleConfig {
+    pub greedy: bool = true,
+    pub temperature: f32 = 1.0,
+    pub top_k: u64 = 0,
+    pub top_p: f32 = 1.0,
+    pub min_p: f32 = 0.0,
+    pub seed: u64 = 0,
+    pub stop_eos: bool = true,
+}
+
+@derive(Copy)
+pub struct Rng {
+    pub state: u64,
+}
+
+@derive(Copy)
+priv struct Cand {
+    idx: u64,
+    prob: f32,
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let s: u64 = if seed == 0 { 11400714819323198485 } else { seed }
+    Rng { state: s }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let x0: u64 = r.state
+    let x1: u64 = x0 ^ (x0 >> 12)
+    let x2: u64 = x1 ^ (x1 << 25)
+    let x3: u64 = x2 ^ (x2 >> 27)
+    r.state = x3
+    x3 * 2685821657736338717
+}
+
+pub fn Rng.next_f32(mut r: Rng) -> f32 {
+    let v: u64 = Rng.next_u64(mut r)
+    let top: u64 = v >> 40
+    top.to_f32() / 16777216.0
+}
+
+pub fn argmax(logits: [f32]) -> u32 {
+    let n: u64 = logits.len()
+    if n == 0u64 { return 0 }
+    if n < 16u64 {
+        let bi: u64 = 0
+        let bv: f32 = logits[0]
+        for i in 1..n {
+            if logits[i] > bv {
+                bv = logits[i]
+                bi = i
+            }
+        }
+        return bi.to_u32()
+    }
+    let vmax = std.simd.f32x8.splat(logits[0])
+    let i0: u64 = 0
+    let lim: u64 = n - 7u64
+    while i0 < lim {
+        let v = std.simd.f32x8.load_slice(logits, i0)
+        vmax = std.simd.f32x8.max(vmax, v)
+        i0 += 8u64
+    }
+    let bv: f32 = std.simd.f32x8.reduce_max(vmax)
+    let sv = std.simd.f32x8.splat(bv)
+    let i1: u64 = 0
+    while i1 < lim {
+        let v = std.simd.f32x8.load_slice(logits, i1)
+        let m = v == sv
+        if std.simd.boolx8.any(m) {
+            let bits: u32 = std.simd.boolx8.bitmask(m)
+            let k0: u64 = 0
+            while k0 < 8u64 {
+                if (bits & (1u32 << k0.to_u32())) != 0u32 {
+                    return (i1 + k0).to_u32()
+                }
+                k0 += 1u64
+            }
+        }
+        i1 += 8u64
+    }
+    let t0: u64 = lim
+    let bi: u64 = 0
+    for j in t0..n {
+        if logits[j] == bv { return j.to_u32() }
+    }
+    bi.to_u32()
+}
+
+pub fn should_stop(config: SampleConfig, token: u32, eos: u32) -> bool {
+    config.stop_eos && token == eos
+}
+
+pub fn sample(mut rng: Rng, logits: [f32], config: SampleConfig) -> u32 {
+    let n: u64 = logits.len()
+    if n == 0 { return 0 }
+    if config.greedy || !(config.temperature > 0.0) { return argmax(logits) }
+    let max_logit: f32 = logits[0]
+    for i in 1..n {
+        if logits[i] > max_logit { max_logit = logits[i] }
+    }
+    let probs: Vec<Cand> = Vec.with_capacity(n)
+    let sum: f32 = 0.0
+    let max_exp: f32 = 0.0
+    for i in 0..n {
+        let z: f32 = (logits[i] - max_logit) / config.temperature
+        let p: f32 = z.exp()
+        if p > max_exp { max_exp = p }
+        sum += p
+        probs.push(Cand { idx: i, prob: p })
+    }
+    if !(sum > 0.0) || !sum.is_finite() { return argmax(logits) }
+    for c in mut probs { c.prob = c.prob / sum }
+    let max_p: f32 = max_exp / sum
+    let mp: f32 = if config.min_p > 1.0 { 1.0 } else if config.min_p < 0.0 { 0.0 } else { config.min_p }
+    let nucleus_limited: bool = config.top_p > 0.0 && config.top_p < 1.0
+    let needs_order: bool = (config.top_k > 0 && config.top_k < n) || nucleus_limited
+    if needs_order {
+        probs.sort_by { a, b =>
+            if a.prob > b.prob { Ordering.Less }
+            else if a.prob < b.prob { Ordering.Greater }
+            else if a.idx < b.idx { Ordering.Less }
+            else if a.idx > b.idx { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+    }
+    let limit: u64 = n
+    if config.top_k > 0 && config.top_k < limit { limit = config.top_k }
+    let kept: Vec<Cand> = Vec.with_capacity(limit)
+    let cum: f32 = 0.0
+    for i in 0..limit {
+        let cand: Cand = probs[i]
+        kept.push(cand)
+        cum += cand.prob
+        if nucleus_limited && cum >= config.top_p { break }
+    }
+    let min_limited: bool = mp > 0.0
+    let threshold: f32 = mp * max_p
+    let final_cands: Vec<Cand> = Vec.with_capacity(kept.len())
+    for cand in kept {
+        if !min_limited || cand.prob >= threshold || final_cands.is_empty() {
+            final_cands.push(cand)
+        }
+    }
+    let total: f32 = 0.0
+    for cand in final_cands.view_of() { total += cand.prob }
+    if !(total > 0.0) { return argmax(logits) }
+    let target: f32 = rng.next_f32() * total
+    for cand in final_cands.view_of() {
+        target -= cand.prob
+        if target < 0.0 { return cand.idx.to_u32() }
+    }
+    match final_cands.get_cloned(final_cands.len() - 1) {
+        .Some(last) => last.idx.to_u32(),
+        .None => argmax(logits),
+    }
+}

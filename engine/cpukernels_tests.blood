@@ -1,0 +1,754 @@
+namespace qwen4blood
+
+fn hex_digit(c: u8) -> u64 {
+    if c >= 97u8 {
+        (c - 87u8).to_u64()
+    } else if c >= 65u8 {
+        (c - 55u8).to_u64()
+    } else {
+        (c - 48u8).to_u64()
+    }
+}
+
+fn hex_bytes(s: str) -> Vec<u8> {
+    let n = s.len() / 2u64
+    let v = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        let hi = hex_digit(s.byte(i * 2u64))
+        let lo = hex_digit(s.byte(i * 2u64 + 1u64))
+        v.push(((hi << 4) | lo).to_u8())
+        i += 1
+    }
+    v
+}
+
+fn hex_u32(s: str) -> u32 {
+    let v: u64 = 0
+    let i: u64 = 2
+    while i < 10u64 {
+        v = (v << 4) | hex_digit(s.byte(i))
+        i += 1
+    }
+    v.to_u32()
+}
+
+fn hex_f32(s: str) -> f32 {
+    std.f32.from_bits(hex_u32(s))
+}
+
+fn make_x(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    let i: u64 = 0
+    while i < n {
+        let ii = i.to_i64()
+        let a = ((ii * 37 + 11) % 101) - 50
+        let b = ((ii * 13 + 7) % 29) - 14
+        v.push(a.to_f32() * 0.03125 + b.to_f32() * 0.015625)
+        i += 1
+    }
+    v
+}
+
+fn test_f16(bytes: [u8], at: u64) -> f32 {
+    let bits = bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8)
+    std.f16.from_bits(bits).to_f32()
+}
+
+fn ref_scale_min(j: u64, row: [u8], soff: u64) -> (u64, u64) {
+    if j < 4u64 {
+        ((row[soff + j] & 63u8).to_u64(), (row[soff + j + 4u64] & 63u8).to_u64())
+    } else {
+        let d = (row[soff + j + 4u64] & 15u8).to_u64() | ((row[soff + j - 4u64] >> 6u8).to_u64() << 4)
+        let m = (row[soff + j + 4u64] >> 4u8).to_u64() | ((row[soff + j] >> 6u8).to_u64() << 4)
+        (d, m)
+    }
+}
+
+fn ref_iq4_val(i: u64) -> i64 {
+    let v: [i64; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+    v[i]
+}
+
+fn ref_dot_q4_k(row: [u8], act: Act) -> f32 {
+    let nb = act.d.len()
+    let sum: f64 = 0.0
+    for b in 0..nb {
+        let boff = b * BLOCK_Q4_K
+        let d = test_f16(row, boff).to_f64()
+        let dmin = test_f16(row, boff + 2u64).to_f64()
+        let ad = act.d[b].to_f64()
+        for j in 0..8u64 {
+            let (sc, m) = ref_scale_min(j, row, boff + 4u64)
+            let g = j / 2u64
+            let odd = j % 2u64
+            for l in 0..32u64 {
+                let qb = row[boff + 16u64 + g * 32u64 + l]
+                let qv = if odd == 0u64 { (qb & 15u8).to_u64() } else { (qb >> 4u8).to_u64() }
+                let w = d * sc.to_f64() * qv.to_f64() - dmin * m.to_f64()
+                let a = act.qs[b * QK_K + j * 32u64 + l].to_i32().to_f64() * ad
+                sum += w * a
+            }
+        }
+    }
+    sum.to_f32()
+}
+
+fn ref_dot_q5_k(row: [u8], act: Act) -> f32 {
+    let nb = act.d.len()
+    let sum: f64 = 0.0
+    for b in 0..nb {
+        let boff = b * BLOCK_Q5_K
+        let d = test_f16(row, boff).to_f64()
+        let dmin = test_f16(row, boff + 2u64).to_f64()
+        let ad = act.d[b].to_f64()
+        for j in 0..8u64 {
+            let (sc, m) = ref_scale_min(j, row, boff + 4u64)
+            let g = j / 2u64
+            let odd = j % 2u64
+            let mask = if odd == 0u64 { 1u64 << (2u64 * g) } else { 2u64 << (2u64 * g) }
+            for l in 0..32u64 {
+                let qb = row[boff + 48u64 + g * 32u64 + l]
+                let nib = if odd == 0u64 { (qb & 15u8).to_u64() } else { (qb >> 4u8).to_u64() }
+                let hb = row[boff + 16u64 + l]
+                let hi = if (hb.to_u64() & mask) != 0u64 { 16u64 } else { 0u64 }
+                let qv = nib + hi
+                let w = d * sc.to_f64() * qv.to_f64() - dmin * m.to_f64()
+                let a = act.qs[b * QK_K + j * 32u64 + l].to_i32().to_f64() * ad
+                sum += w * a
+            }
+        }
+    }
+    sum.to_f32()
+}
+
+fn ref_dot_q8_0(row: [u8], act: Act) -> f32 {
+    let nb = act.d.len()
+    let sum: f64 = 0.0
+    for b in 0..nb {
+        let ad = act.d[b].to_f64()
+        for ib in 0..8u64 {
+            let off = b * 8u64 * BLOCK_Q8_0 + ib * BLOCK_Q8_0
+            let d = test_f16(row, off).to_f64()
+            for l in 0..32u64 {
+                let qv = row[off + 2u64 + l].to_i8().to_i64()
+                let w = d * qv.to_f64()
+                let a = act.qs[b * QK_K + ib * 32u64 + l].to_i32().to_f64() * ad
+                sum += w * a
+            }
+        }
+    }
+    sum.to_f32()
+}
+
+fn ref_dot_iq4_xs(row: [u8], act: Act) -> f32 {
+    let nb = act.d.len()
+    let sum: f64 = 0.0
+    for b in 0..nb {
+        let boff = b * BLOCK_IQ4_XS
+        let d = test_f16(row, boff).to_f64()
+        let ad = act.d[b].to_f64()
+        let sh = row[boff + 2u64].to_u64() | (row[boff + 3u64].to_u64() << 8)
+        for ib in 0..8u64 {
+            let ls = ((row[boff + 4u64 + ib / 2u64] >> (4u64 * (ib % 2u64)).to_u8()).to_u64() & 15u64)
+                | (((sh >> (2u64 * ib)) & 3u64) << 4)
+            let dl = d * (ls.to_i64() - 32i64).to_f64()
+            for l in 0..32u64 {
+                let qb = row[boff + 8u64 + ib * 16u64 + (l % 16u64)]
+                let nib = if l < 16u64 { (qb & 15u8).to_u64() } else { (qb >> 4u8).to_u64() }
+                let w = dl * ref_iq4_val(nib).to_f64()
+                let a = act.qs[b * QK_K + ib * 32u64 + l].to_i32().to_f64() * ad
+                sum += w * a
+            }
+        }
+    }
+    sum.to_f32()
+}
+
+fn ref_dot_q6_k(row: [u8], act: Act) -> f32 {
+    let nb = act.d.len()
+    let sum: f64 = 0.0
+    for b in 0..nb {
+        let boff = b * BLOCK_Q6_K
+        let d = test_f16(row, boff + 208u64).to_f64()
+        let ad = act.d[b].to_f64()
+        for c in 0..2u64 {
+            let qlbase = boff + c * 64u64
+            let qhbase = boff + 128u64 + c * 32u64
+            let scbase = boff + 192u64 + c * 8u64
+            for l in 0..32u64 {
+                let is = l / 16u64
+                let ql0 = row[qlbase + l]
+                let ql1 = row[qlbase + 32u64 + l]
+                let qh = row[qhbase + l].to_u64()
+                let q1 = ((ql0 & 15u8).to_u64() | ((qh & 3u64) << 4)).to_i64() - 32i64
+                let q2 = ((ql1 & 15u8).to_u64() | (((qh >> 2u64) & 3u64) << 4)).to_i64() - 32i64
+                let q3 = ((ql0 >> 4u8).to_u64() | (((qh >> 4u64) & 3u64) << 4)).to_i64() - 32i64
+                let q4 = ((ql1 >> 4u8).to_u64() | (((qh >> 6u64) & 3u64) << 4)).to_i64() - 32i64
+                let s1 = row[scbase + is].to_i8().to_f64()
+                let s2 = row[scbase + is + 2u64].to_i8().to_f64()
+                let s3 = row[scbase + is + 4u64].to_i8().to_f64()
+                let s4 = row[scbase + is + 6u64].to_i8().to_f64()
+                let ebase = b * QK_K + c * 128u64 + l
+                let a0 = act.qs[ebase].to_i32().to_f64() * ad
+                let a1 = act.qs[ebase + 32u64].to_i32().to_f64() * ad
+                let a2 = act.qs[ebase + 64u64].to_i32().to_f64() * ad
+                let a3 = act.qs[ebase + 96u64].to_i32().to_f64() * ad
+                sum += d * s1 * q1.to_f64() * a0 + d * s2 * q2.to_f64() * a1 + d * s3 * q3.to_f64() * a2 + d * s4 * q4.to_f64() * a3
+            }
+        }
+    }
+    sum.to_f32()
+}
+
+fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol * (1.0 + std.f32.abs(b))
+}
+
+const CASE_Q4_K: str = "071ac825fff6fdfefff3fffb6799319670a335689bcd588a245789bce6690b356892c5f79a1d4f71a34679abde689225d6791c3e6892b5678abd477aa346799bc6f80b34578ab4d7891c4f7093c5689b1c4578a2d5f89b2e5680b35689bc4f799134679acdf78a235679a2d5780b3e6789bde5790c34679bc4f79a2e5689b2e579ac3f6890c3679acdf67a1d4578acd4071af725fffcfdfcfef2fff73b03cc7c3f609335688bbd487a144779a4c6f90b3e5882b5578a1d4f719336699bc6588ba4d679ac3e6982b5578abd477a1346799bc6f80b2e578ab4d77aac4f60933568780b3467a1d4679a1c5f80b24578bbee6891246699c3f6791c4578a2d577aa2d4679acc6f80b35578ab4e78a1c4f7093c5689bce5881245789acd6691c356892ca19b625f9f9fff9f5f8fcf28ea9fdbd78ab2e5680b35689bc4f79a134679ac4f78a2d5689b2e5780b3e6791c4679acd25578ab4e78a1c4f70a3d5689b2e5881245789bce6690c356892c5f89a1d4671aad4679a235689b3e6881b4e77a1d4679acc5f80b35588bbe5680b346799c3f6699235689abde77a134679acd6f90b3e6781b4e78abd4f70a345689bce588b24331af425fbfafcf5b5fffab6c1ef45f5d477aa3c6f90c36688bbe578a14477a9c4f6093c5588b2e588ba4d7791c366990b346791c4f7991c4f70a34578abdd689a245689bce6791b4578a2d5679a2d5f779ac3e70a3d5589a2d5781b4f6790b3669abd5679a15578abc4f71b336689b22e588124578abde6690c356892c5f89b1e4670a34679ac3f699124578ab4e77a"
+const CASE_Q5_K: str = "d715d625fff7fcfcfdf3fffb667a2277d8c69465673b38d78cace3471a71959c69ce5672b3ad39c8ce9465631b59d68ce0457bd0369baf05389d0368cdd2076ac0249aff243a9ff1578ce147bcc12459bdf3187ed0248ac0257baff5579df248acf20769cf1579de043a8fe0469bd1372a8bd1349af0364dae00669df3597fd23369c0268cef05369cf255abe2086ecf0369cbd20968cf2697fe253c9bf253bae1485fc02087bd147bdce31a7ae047a9c515f525fffdfdfdfcf3fffa6e05de8e1958c68ce5670b38d59cace1465233b59d69cec674a32d1958ce9c65630a71977ec0256bc0167b9ff5389de3479cf2075db01469af042a8fe1367cd1378bb10657bdf3487ec2248ac0157b9ff5379de248acf1076dbf1569ce046a8fe0367bd1d10769df33a9ce24399f00668bf156ccc03358be2387fdf3188be054badf454b9ce2489cf10769bf1569ce04398fe0369bd1268cb00348aef359bdd3187bc024b115d625f8f9fef8f4f7fbf18f88feaf71a30d78caceb467233959d68ce4674a32b39dacebc67631a51958cece74e323e0465cbd1076ac03798fe24379df3598fe154bac0265cbf1076ecf3198ce248a59bf1579ee041a8fe046abd1374ca01338ae0369cdd3086bc0349af0253b9df155b9cf2457bc1276ec01178cef43a9de3499af1075ab0166cad00568ce3397fdc2246ac0157bcff4379ce2489cf1075dbf1369ce045a8fd0367bd1268ca00648ca151126fdfdfff7b2fff9b5c2bf27e64670a32919daceb467631a51968cece34e32b18d3c6bc65672a73918c28eb467b8fe5479df2085cb1076daf05298ed43a7fd0268ba1074ca0f658aee3196dc320669ce3398fe23389ef0558be055bbcf2558bd1378ecf2178ae044a9df344aafef3687ee055cbb0254bbf1288fdf3087ce257bad04539af148a9f01766cd14754eb01137ae046addd3096ad03399f0263c9d00668cf2596fc22359bf2588eef4"
+const CASE_Q8_0: str = "ab2182aeda06315d002cc2ee1945e81440d601a4d0fc28537f8cb8e4103b670aa0cc0a21f628bff02153db0da4d5063869f289baeb1d4e7f169fd00233cafb2c5ee718afcc21e40f3a65fda2cdf8234df21db5e00b36db0630c9f41ec3ee19446e81acd7012c7b215cfc8ebbe91643e3103dd0fd2acaf724527f84b1de0c39660698c6f3204ded1aea2050d6089dcf023467ec81b3e6184b7d1298cafd2f62f629afe114a8db0d3f72f84b2195c4f221507f1baad90836d30230bfee1db9e8174674039fcefd2c5bf786b4e3a920154ad90e43c2f72dbbf1265bda0f9ed3093e730281b6eb2156e51a4fce0339c71a21fd2d5ee881b2e21343740d97c8f82959f222adde0e3fd7083869f38cbded1e4ebb217181acd8032e59fd28c0eb16bae5113c67ffa2cef924507b8bb6e10d38dc0732fc21ccf51fc7f01943df08b0d9032c567f99c3ec153fe710acd5ff28d0f9234ce811ec21b8e20c366007a1cbf51f49f01ab4de0832d9032d56f11bc2ec16406981abd5ff7b212c59f926b8e61340e00d3acdfa9ac7f4224f7c81aedc0936630330c3f01dbdeacc211641d904a9d4ff29547f92bce7123d680ca5d0fa25caf5204be30eb3dd08335eb920f484b9ed2256e71b9cd1053acafe3367e81dade2164b7f0090c5f92e62f227a8ab21e20e3add0834caf622c5f01c487481add804305cff95c0ec1844e7123ed400a39b21cefa27537f8ab6e20e3b67099ecaf6224ef01d49de0aacd804315df294c0ec18fa20053768f086b8e91b4d7f159cce0032c8fa2b5de517acde104274fb91c3f52758fa20ee20a8d90b3dd30537bef022b8e91b4d7f069cce003264fa81b3e51748de10426b21cefc29c8f623517f81afdd0a38660496c3f11f4deb1947d806a4d2002e5ced8b3a21b7e61545740f9dccfb2b5af525b2e111acdb0b3a6af792c1f120507f1aa7d706ab2131d4002cc2ee19bce814406b01a4d0fc28537f8cb8e4103bde0a36ccf823c6f22a212151dc0ca6d6063666008cbcec1c4ce61646d20232cbfb2b5be781b1e1114171cc210aa2cdf8234df21db5e00b36db06305bf498c3ee19446e81acd7012c57fc27bf7b21e916b6e3103d6bfd9dcaf724527f84b1de0c39660633c6f320c0ed1a48da07a7ec21d7012b557f97c0ea143ee50faad3fd27cef8224ce610b7e10b355f05a0caf41efc2147ef18b4dd0730d8012b54f019c1eb143d6781aad4fd2750f821bde71039e10bbb2136cef99dc8f31f4a7585b0dc07325e012dc4ef1b46ea1540d803a7d2fd28547f1a2181b2e21343740d97c8f829c1f22253de0ea7d7083869f38cbded1e4ee718a2d3a9200339c7fd3267e61baadf154a7ffe8dc2f72d62f126a5da0f45d3093ebdf227b6bb21ef1b467181acd8032e59fd95c0eb1642e5113cd3ff2acef924507b8bb6e10d38ea2074088ec1f32558ec1f51d70a9ed1033668ee83b5e81a4d7f1499ccfe31c5f82a5b21b7e513b1df0d3c6afa97c6f422517f1cacdb0937d50331c1f01ebbea18467504"
+const CASE_IQ4_XS: str = "ef0d30f3402e2cb98fedcb87542208f5dca976431a76e3cba9652d0965e2cb874ecb874421a96fdd5589cc3f78b13467abdef70a224589cc2208ffddba76431a77f3cc98552c99651d4589b1e478bc2e569023569acdff796fdca965321086eecb87542b98f4dda99addf5890d2367bbe367abee4589c14478bc2e5690d2559acdff79013367abee138e0ccfe0219ee1ef80224578bbdef81b33569ac35689ccdca9653ca966e3bb874ecb985422a06fc35589bcee78a13467aaddf60a224589bbdef70b235699cde589cc3477a1346776e3cb885ecb985422a07fddba764311a95feda965220a86fecc87431c9854e15589cce5891c3467abd3679acd4f80222c986532b07fedba87432197fedca965ba0d003c3341c00f875421a96fedba76331086fecc98542c0975eecb87431b87f4dda9653dba7633cc98552ca96532b07feebb87442198ffedba76331097ffdc9854210965eebb76542b08f4dda9763dba7643c1985ecc98abde4589c24478bcef680023569addf679113467abdef70a224589cce588bc3eba764d1a7743c1985edc996532b07fed1b0ecc0ce2a0f855cb985422a06fddba76431a77eecc9855ddf60a224588bce578bb3e669ac3569a54cc986e3ca96533b18fedbb875422089022559acdff79013367abe367ab1e4598431c9854e1ba763ebb7632d0985fdd669acd4f80b24578bbdef81133569acd1197ffdca965320965e2cb874ecb9854edba763ebb8743d1985fdca965320075"
+const CASE_Q6_K: str = "9fdf5a941f5039140ee8c9adee69a3339ccacbf92a2459238452bc81bb1cea1b1bb60ca2bd933e442335d43acc2bb1cc72cc93e1b302d92afa408a61ab82d0a2b174905a7d3a5b17cae5a7c285b16c8fb326c7231b362f903c9400a114a6110aa2f7e1b2a0115b411a0049c309f263b1dd92bfd4f8b62b480c8a4ecc8195b3d763bd14638914bec967bec863b9146389e74d3a944d3b904ae7913ae44d3a944d1c71cb2cb51b6cc61ba1c61cb1cb6cb5e49339e45e39e34e34934ae49339e45e997d83816b907e8a72967f8976806995310e84918c9d2a1c29ab15a913aea2ad213b1237d419cd0bb0cd924f533145e338dcea40ab51bca2c1b319c82a493b9a40aba1427516421bb6efbabc8eb0518425f02ca621a125a6212a1b1f9f1b941f901419f049b208e262a1226b512a095ad3ba238551b38ebabde9bb1649147643a4714b9f38dc29c916b9c3afb05d304aed3ad7a10ad77d1aa47d17a04ad7ad0ae47dd963be1462c9146ec923bed963be1462389f46e89f35e85234ef41389f45e893c618b1c76cb21b6d861b71c66cb1c76c748f899c7c758a6b9e7a726b80659577830e9def5b930f5149040cf8baacfe6ab1249ccacbf92a2459238452bc81bb1cea1b1bb60ca2cd933e442335d32acc1bb1cc62cca3d2c312d92be9309a51ab91c1a2b073905a8d2b5a08cbf498d195a26b9fbd2ab92e253a219f249b10af1cab1f16a1f8e1b191115a411a015ac209f272b2de92bfd4f8a63a480c8a4fcc8195b3d763bd14638914bec967bec863b9146389e74d3a944d3b904ae7913ae44d3a944d1c71cb2cb51b6cc61ba1c61cb1cb6cb5e7903ae75d3ae04d37904ae7903ae75d69867a7c9b6d8777949a8073917f9a68c60f84918b9d2a1c19ba15a904aea29d213b1336d419cd0ba0cd924e532145e338dcea40ab51bca2c1b319c82a493b9a40aba1427616411bb6efbbbb8fb0508425f02da521a225a6221a2c1e9f1b941f911309f049b208f152b1126b511a196ac3ca238551b38fbabde8ba1648147742a4704c9e39dc28ca15b8c3afb15d3f4aed39d7a10ad77d1aa47d17a04ad7ad0ae47dd963be1462c9146ec923bed963be1462389f46e89f35e85234ef41389f45e893c618b1c76cb21b6d861b71c668b1c76c758d899d7a75896b9a7b706f80629577ea8f"
+const CASE_IQ4_NL: str = "efa18fedcb87542208f5dca976431a76e3cb32a1a9652d0965e2cb874ecb874421a96fdd86215589cc3f78b13467abdef70a224589cc8fa12208ffddba76431a77f3cc98552c99652ba1875421a96fedba76321086fecc98542c29a10975eecb87431b87f4dda9653dba763287a1cc98552ca96532b07feebb87442198fffca0edba76331096ffdc9854210965eebb76"
+
+fn yref_q4_k(i: u64) -> f32 {
+    if i == 0u64 { hex_f32("0xc0114c12") } else { hex_f32("0xc16f563b") }
+}
+
+fn yref_q5_k(i: u64) -> f32 {
+    if i == 0u64 { hex_f32("0xbfd1e28d") } else { hex_f32("0xc156049a") }
+}
+
+fn yref_q8_0(i: u64) -> f32 {
+    if i == 0u64 { hex_f32("0xbff214e6") } else { hex_f32("0xc153076c") }
+}
+
+fn yref_iq4_xs(i: u64) -> f32 {
+    if i == 0u64 { hex_f32("0xc015dd4b") } else { hex_f32("0xc1525a1d") }
+}
+
+fn yref_q6_k(i: u64) -> f32 {
+    if i == 0u64 { hex_f32("0x43c38f2e") } else { hex_f32("0xc3eede9e") }
+}
+
+fn yref_iq4_nl(i: u64) -> f32 {
+    if i == 0u64 { hex_f32("0xc02c6dba") } else { hex_f32("0x3dfc6200") }
+}
+
+fn dq_iq4_nl(i: u64) -> f32 {
+    let bits: [u32; 128] = [0xbfa79fc0, 0xbf4cb580, 0xbee17a00, 0x3ded5800, 0x3f115f80, 0x3f763e80, 0xbc3de000, 0x3ecfad00, 0xbf1d3d80, 0xbe1a4600, 0x3e828a00, 0x3f40d780, 0xbe945700, 0x3e828a00, 0x3f40d780, 0xbee17a00, 0xbc3de000, 0xbf8405c0, 0xbf1d3d80, 0xbc3de000, 0x3ecfad00, 0x3f763e80, 0x3fbc6440, 0xbfa79fc0, 0xbf4cb580, 0xbe945700, 0x3ded5800, 0x3f115f80, 0x3f9a4600, 0x3ded5800, 0xbf8405c0, 0xbf1d3d80, 0xbe071400, 0x3eb5d600, 0xbf333d00, 0xbe071400, 0x3eb5d600, 0x3f579b00, 0xbec56c00, 0x3dcfd000, 0xbf673100, 0xbec56c00, 0x3dcfd000, 0x3efe9200, 0x3f871400, 0xbe071400, 0xbf92c480, 0xbf333d00, 0xbe81e200, 0x3e649800, 0x3f579b00, 0x3fa4f380, 0x3e649800, 0xbf673100, 0xbf09ad00, 0xbc264000, 0x3efe9200, 0xbf09ad00, 0xbc264000, 0x3efe9200, 0x3f579b00, 0xbe81e200, 0x3e649800, 0xbf333d00, 0xbec15200, 0x3e0f9c00, 0x3f125f00, 0x3f9c0980, 0x3c30c000, 0xbf8f9c00, 0xbf075300, 0xbddcf000, 0x3ed1e400, 0x3f75cb00, 0xbddcf000, 0x3e8a1600, 0xbf653900, 0xbec15200, 0x3e0f9c00, 0x3f125f00, 0xbec15200, 0x3c30c000, 0x3f125f00, 0xbf338300, 0xbddcf000, 0x3ed1e400, 0xbf338300, 0xbe730800, 0x3e8a1600, 0x3f3e8f00, 0x3f9c0980, 0xbfaf5e80, 0xbf653900, 0xbf075300, 0x3c30c000, 0x3f125f00, 0x3f66ae80, 0xbc31e000, 0xbf9d07c0, 0xbf3fc580, 0xbe8af700, 0x3e749400, 0x3f34a780, 0xbe8af700, 0x3dde5800, 0x3f34a780, 0xbf134d80, 0xbc31e000, 0x3ec28d00, 0xbf134d80, 0xbe108600, 0x3ec28d00, 0x3f66ae80, 0x3fb07c40, 0xbf9d07c0, 0xbf3fc580, 0xbed33a00, 0x3dde5800, 0x3f082f80, 0x3f908600, 0x3dde5800, 0xbf9d07c0, 0xbf134d80, 0xbe108600, 0x3ec28d00, 0x3f66ae80, 0xbe108600, 0x3e749400]
+    std.f32.from_bits(bits[i])
+}
+
+test "act_quantize" {
+    let x = make_x(512)
+    let act = quantize_act(x)
+    assert act.d.len() == 2u64
+    assert act.bsum32.len() == 16u64
+    assert act.qs.len() == 512u64
+    for b in 0..2u64 {
+        for l in 0..8u64 {
+            let bs = act.bsum32[b * 8u64 + l]
+            let t: i32 = 0
+            for m in 0..32u64 {
+                t += act.qs[b * QK_K + l * 32u64 + m].to_i32()
+            }
+            assert bs == t.to_f32()
+        }
+        let s: f32 = 0.0
+        for j in 0..8u64 {
+            s += act.bsum32[b * 8u64 + j]
+        }
+        let all: i32 = 0
+        for j in 0..QK_K {
+            all += act.qs[b * QK_K + j].to_i32()
+        }
+        assert s == all.to_f32()
+        for j in 0..8u64 {
+            assert act.bsum16[b * 16u64 + 2u64 * j] + act.bsum16[b * 16u64 + 2u64 * j + 1u64] == act.bsum32[b * 8u64 + j]
+        }
+        for k in 0..16u64 {
+            let t: i32 = 0
+            for m in 0..16u64 {
+                t += act.qs[b * QK_K + k * 16u64 + m].to_i32()
+            }
+            assert act.bsum16[b * 16u64 + k] == t.to_f32()
+        }
+    }
+    let z = make_x(256)
+    for i in 0..256u64 {
+        z[i] = 0.0
+    }
+    let az = quantize_act(z)
+    assert az.d[0] == 0.0
+    assert az.bsum32[0] == 0.0
+    assert az.qs[0] == 0
+}
+
+test "q4_k_fixture" {
+    let w = hex_bytes(CASE_Q4_K)
+    assert w.len() == 576u64
+    let x = make_x(512)
+    let act = quantize_act(x)
+    for r in 0..2u64 {
+        let row = w[r * 288u64 .. r * 288u64 + 288u64]
+        let y = dot_q4_k_act(row, act)
+        let ys = ref_dot_q4_k(row, act)
+        assert approx(y, ys, 1e-4)
+        let yl = yref_q4_k(r)
+        assert approx(y, yl, 0.01)
+        let yf = dot_q4_k(row, x)
+        assert approx(yf, yl, 0.01)
+    }
+}
+
+test "q5_k_fixture" {
+    let w = hex_bytes(CASE_Q5_K)
+    assert w.len() == 704u64
+    let x = make_x(512)
+    let act = quantize_act(x)
+    for r in 0..2u64 {
+        let row = w[r * 352u64 .. r * 352u64 + 352u64]
+        let y = dot_q5_k_act(row, act)
+        let ys = ref_dot_q5_k(row, act)
+        assert approx(y, ys, 1e-4)
+        let yl = yref_q5_k(r)
+        assert approx(y, yl, 0.01)
+        let yf = dot_q5_k(row, x)
+        assert approx(yf, yl, 0.01)
+    }
+}
+
+test "q8_0_fixture" {
+    let w = hex_bytes(CASE_Q8_0)
+    assert w.len() == 1088u64
+    let x = make_x(512)
+    let act = quantize_act(x)
+    for r in 0..2u64 {
+        let row = w[r * 544u64 .. r * 544u64 + 544u64]
+        let y = dot_q8_0_act(row, act)
+        let ys = ref_dot_q8_0(row, act)
+        assert approx(y, ys, 1e-4)
+        let yl = yref_q8_0(r)
+        assert approx(y, yl, 0.01)
+        let yf = dot_q8_0(row, x)
+        assert approx(yf, yl, 0.01)
+    }
+}
+
+test "iq4_xs_fixture" {
+    let w = hex_bytes(CASE_IQ4_XS)
+    assert w.len() == 544u64
+    let x = make_x(512)
+    let act = quantize_act(x)
+    for r in 0..2u64 {
+        let row = w[r * 272u64 .. r * 272u64 + 272u64]
+        let y = dot_iq4_xs_act(row, act)
+        let ys = ref_dot_iq4_xs(row, act)
+        assert approx(y, ys, 1e-4)
+        let yl = yref_iq4_xs(r)
+        assert approx(y, yl, 0.01)
+        let yf = dot_iq4_xs(row, x)
+        assert approx(yf, yl, 0.01)
+    }
+}
+
+test "q6_k_fixture" {
+    let w = hex_bytes(CASE_Q6_K)
+    assert w.len() == 840u64
+    let x = make_x(512)
+    let act = quantize_act(x)
+    for r in 0..2u64 {
+        let row = w[r * 420u64 .. r * 420u64 + 420u64]
+        let y = dot_q6_k_act(row, act)
+        let ys = ref_dot_q6_k(row, act)
+        assert approx(y, ys, 1e-4)
+        let yl = yref_q6_k(r)
+        assert approx(y, yl, 0.01)
+        let yf = dot_q6_k(row, x)
+        assert approx(yf, yl, 0.01)
+    }
+}
+
+test "iq4_nl_dequant_and_gather" {
+    let w = hex_bytes(CASE_IQ4_NL)
+    assert w.len() == 144u64
+    let out = Vec.filled<f32>(128u64, 0.0)
+    let ok = iq4_nl_dequant_row(w[0..72u64], mut out)
+    assert ok
+    for i in 0..128u64 {
+        assert out[i].to_bits() == dq_iq4_nl(i).to_bits()
+    }
+    let x = make_x(128)
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let out1 = Vec.filled<f32>(128u64, 0.0)
+    let ok1 = iq4_nl_dequant_row(w[72u64..144u64], mut out1)
+    assert ok1
+    for i in 0..128u64 {
+        s0 += out[i].to_f64() * x[i].to_f64()
+        s1 += out1[i].to_f64() * x[i].to_f64()
+    }
+    assert approx(s0.to_f32(), yref_iq4_nl(0u64), 0.001)
+    assert approx(s1.to_f32(), yref_iq4_nl(1u64), 0.001)
+    let ids = [1u64, 0u64, 1u64]
+    let g = Vec.filled<f32>(384u64, 0.0)
+    let gok = iq4_nl_gather(w, ids, mut g)
+    assert gok
+    for i in 0..128u64 {
+        assert g[i].to_bits() == out1[i].to_bits()
+        assert g[i + 128u64].to_bits() == out[i].to_bits()
+        assert g[i + 256u64].to_bits() == out1[i].to_bits()
+    }
+    let bad = iq4_nl_gather(w, [7u64], mut g[0..128u64])
+    assert !bad
+}
+
+test "matvec_kinds" {
+    let x = make_x(512)
+    let act = quantize_act(x)
+    let w4 = hex_bytes(CASE_Q4_K)
+    let y = Vec.filled<f32>(2u64, 0.0)
+    matvec_q4_k_act(w4, 2u64, act, mut y)
+    assert approx(y[0], yref_q4_k(0u64), 0.01)
+    assert approx(y[1], yref_q4_k(1u64), 0.01)
+    let y2 = Vec.filled<f32>(2u64, 0.0)
+    matvec_q4_k(w4, 2u64, x, mut y2)
+    assert y2[0].to_bits() == y[0].to_bits()
+    let ok4 = matvec(12u32, w4, 2u64, x, mut y2)
+    assert ok4
+    let y5 = Vec.filled<f32>(2u64, 0.0)
+    let ok5 = matvec(13u32, hex_bytes(CASE_Q5_K), 2u64, x, mut y5)
+    assert ok5
+    assert approx(y5[1], yref_q5_k(1u64), 0.01)
+    let y8 = Vec.filled<f32>(2u64, 0.0)
+    let ok8 = matvec(8u32, hex_bytes(CASE_Q8_0), 2u64, x, mut y8)
+    assert ok8
+    assert approx(y8[0], yref_q8_0(0u64), 0.01)
+    let yx = Vec.filled<f32>(2u64, 0.0)
+    let okx = matvec(23u32, hex_bytes(CASE_IQ4_XS), 2u64, x, mut yx)
+    assert okx
+    assert approx(yx[1], yref_iq4_xs(1u64), 0.01)
+    let y6 = Vec.filled<f32>(2u64, 0.0)
+    let okq6 = matvec(14u32, hex_bytes(CASE_Q6_K), 2u64, x, mut y6)
+    assert okq6
+    assert approx(y6[0], yref_q6_k(0u64), 0.01)
+    assert approx(y6[1], yref_q6_k(1u64), 0.01)
+    matvec_q6_k_act(hex_bytes(CASE_Q6_K), 2u64, act, mut y6)
+    assert approx(y6[1], yref_q6_k(1u64), 0.01)
+    let okbad = matvec(20u32, w4, 2u64, x, mut yx)
+    assert !okbad
+    let z = make_x(512)
+    for i in 0..512u64 {
+        z[i] = 0.0
+    }
+    matvec_q4_k(w4, 2u64, z, mut y2)
+    assert y2[0] == 0.0
+    assert y2[1] == 0.0
+}
+
+
+test "act_mul_matches_single_and_multi_vec_kernels_bitwise" {
+    let xa = make_x(512)
+    let big = make_x(2048)
+    let acts = quantize_act_mul(big, 4u64)
+    let a0 = quantize_act(big[0..512u64])
+    assert acts.d[0].to_bits() == a0.d[0].to_bits()
+    assert acts.d[1].to_bits() == a0.d[1].to_bits()
+    for i in 0..16u64 {
+        assert acts.bsi[i] == a0.bsi[i]
+        assert acts.bsum16[i].to_bits() == a0.bsum16[i].to_bits()
+    }
+    for i in 0..8u64 {
+        assert acts.bsum32[i].to_bits() == a0.bsum32[i].to_bits()
+    }
+    for i in 0..512u64 {
+        assert acts.qs[i] == a0.qs[i]
+        assert acts.qs_iq[i] == a0.qs_iq[i]
+    }
+    let a1 = quantize_act(big[512u64..1024u64])
+    let a2 = quantize_act(big[1024u64..1536u64])
+    let a3 = quantize_act(big[1536u64..2048u64])
+    let w4 = hex_bytes(CASE_Q4_K)
+    for r in 0..2u64 {
+        let row = w4[r * 288u64 .. r * 288u64 + 288u64]
+        let s0 = dot_q4_k_act(row, a0)
+        let s1 = dot_q4_k_act(row, a1)
+        let s2 = dot_q4_k_act(row, a2)
+        let s3 = dot_q4_k_act(row, a3)
+        let (b0, b1, b2, b3) = dot_q4_k_act4(row, acts, 0u64, 1u64, 2u64, 3u64)
+        assert b0.to_bits() == s0.to_bits()
+        assert b1.to_bits() == s1.to_bits()
+        assert b2.to_bits() == s2.to_bits()
+        assert b3.to_bits() == s3.to_bits()
+        let (p1, p3) = dot_q4_k_act2(row, acts, 1u64, 3u64)
+        assert p1.to_bits() == s1.to_bits()
+        assert p3.to_bits() == s3.to_bits()
+    }
+    let wx = hex_bytes(CASE_IQ4_XS)
+    for r in 0..2u64 {
+        let row = wx[r * 272u64 .. r * 272u64 + 272u64]
+        let s0 = dot_iq4_xs_act(row, a0)
+        let s1 = dot_iq4_xs_act(row, a1)
+        let s2 = dot_iq4_xs_act(row, a2)
+        let s3 = dot_iq4_xs_act(row, a3)
+        let (b0, b1, b2, b3) = dot_iq4_xs_act4(row, acts, 0u64, 1u64, 2u64, 3u64)
+        assert b0.to_bits() == s0.to_bits()
+        assert b1.to_bits() == s1.to_bits()
+        assert b2.to_bits() == s2.to_bits()
+        assert b3.to_bits() == s3.to_bits()
+        let (p1, p3) = dot_iq4_xs_act2(row, acts, 1u64, 3u64)
+        assert p1.to_bits() == s1.to_bits()
+        assert p3.to_bits() == s3.to_bits()
+    }
+    assert xa[0] == big[0]
+}
+
+test "matvec_mul_rows_bitwise_and_multiblock" {
+    let x = make_x(8192)
+    let acts = quantize_act_mul(x, 4u64)
+    let a0 = quantize_act(x[0..2048u64])
+    let a1 = quantize_act(x[2048u64..4096u64])
+    let a2 = quantize_act(x[4096u64..6144u64])
+    let a3 = quantize_act(x[6144u64..8192u64])
+    let w4 = hex_bytes(CASE_Q4_K)
+    let r4 = Vec.with_capacity<u8>(8u64 * 144u64)
+    for i in 0..4u64 {
+        r4.push_bytes(w4[0..288u64])
+    }
+    let w4b = Vec.with_capacity<u8>(2u64 * 1152u64)
+    w4b.push_bytes(r4)
+    w4b.push_bytes(r4)
+    let y = Vec.filled<f32>(2u64 * 4u64, 0.0)
+    let ids = [0u64, 1u64, 2u64, 3u64]
+    let ok = matvec_mul_rows(GGML_Q4_K, w4b, 2u64, acts, ids, 4u64, mut y)
+    assert ok
+    assert y[0].to_bits() == dot_q4_k_act(r4, a0).to_bits()
+    assert y[1].to_bits() == dot_q4_k_act(r4, a1).to_bits()
+    assert y[2].to_bits() == dot_q4_k_act(r4, a2).to_bits()
+    assert y[3].to_bits() == dot_q4_k_act(r4, a3).to_bits()
+    assert y[4].to_bits() == dot_q4_k_act(r4, a0).to_bits()
+    assert y[7].to_bits() == dot_q4_k_act(r4, a3).to_bits()
+    let y3 = Vec.filled<f32>(2u64 * 3u64, 0.0)
+    let ids3 = [3u64, 1u64, 0u64]
+    let ok3 = matvec_mul_rows(GGML_Q4_K, w4b, 2u64, acts, ids3, 3u64, mut y3)
+    assert ok3
+    assert y3[0].to_bits() == dot_q4_k_act(r4, a3).to_bits()
+    assert y3[1].to_bits() == dot_q4_k_act(r4, a1).to_bits()
+    assert y3[2].to_bits() == dot_q4_k_act(r4, a0).to_bits()
+    let y2 = Vec.filled<f32>(2u64 * 2u64, 0.0)
+    let ids2 = [2u64, 0u64]
+    let ok2 = matvec_mul_rows(GGML_Q4_K, w4b, 2u64, acts, ids2, 2u64, mut y2)
+    assert ok2
+    assert y2[0].to_bits() == dot_q4_k_act(r4, a2).to_bits()
+    assert y2[1].to_bits() == dot_q4_k_act(r4, a0).to_bits()
+    let wx = hex_bytes(CASE_IQ4_XS)
+    let rx = Vec.with_capacity<u8>(8u64 * 136u64)
+    for i in 0..4u64 {
+        rx.push_bytes(wx[0..272u64])
+    }
+    let wxb = Vec.with_capacity<u8>(2u64 * 1088u64)
+    wxb.push_bytes(rx)
+    wxb.push_bytes(rx)
+    let yx = Vec.filled<f32>(2u64 * 4u64, 0.0)
+    let okx = matvec_mul_rows(GGML_IQ4_XS, wxb, 2u64, acts, ids, 4u64, mut yx)
+    assert okx
+    assert yx[0].to_bits() == dot_iq4_xs_act(rx, a0).to_bits()
+    assert yx[1].to_bits() == dot_iq4_xs_act(rx, a1).to_bits()
+    assert yx[2].to_bits() == dot_iq4_xs_act(rx, a2).to_bits()
+    assert yx[3].to_bits() == dot_iq4_xs_act(rx, a3).to_bits()
+    assert yx[7].to_bits() == dot_iq4_xs_act(rx, a3).to_bits()
+    let ybad = Vec.filled<f32>(8u64, 0.0)
+    let okbad = matvec_mul_rows(GGML_Q6_K, wxb, 2u64, acts, ids, 4u64, mut ybad)
+    assert !okbad
+}
+
+test "multiblock_k2048" {
+    let x = make_x(2048)
+    let act = quantize_act(x)
+    assert act.d.len() == 8u64
+    let w4 = hex_bytes(CASE_Q4_K)
+    let row4 = Vec.with_capacity<u8>(8u64 * 144u64)
+    for i in 0..4u64 {
+        row4.push_bytes(w4[0..288u64])
+    }
+    assert row4.len() == 1152u64
+    let y4 = dot_q4_k_act(row4, act)
+    assert approx(y4, ref_dot_q4_k(row4, act), 1e-4)
+    let w5 = hex_bytes(CASE_Q5_K)
+    let row5 = Vec.with_capacity<u8>(8u64 * 176u64)
+    for i in 0..4u64 {
+        row5.push_bytes(w5[0..352u64])
+    }
+    let y5 = dot_q5_k_act(row5, act)
+    assert approx(y5, ref_dot_q5_k(row5, act), 1e-4)
+    let w8 = hex_bytes(CASE_Q8_0)
+    let row8 = Vec.with_capacity<u8>(64u64 * 34u64)
+    for i in 0..4u64 {
+        row8.push_bytes(w8[0..544u64])
+    }
+    let y8 = dot_q8_0_act(row8, act)
+    assert approx(y8, ref_dot_q8_0(row8, act), 1e-4)
+    let wx = hex_bytes(CASE_IQ4_XS)
+    let rowx = Vec.with_capacity<u8>(8u64 * 136u64)
+    for i in 0..4u64 {
+        rowx.push_bytes(wx[0..272u64])
+    }
+    let yx = dot_iq4_xs_act(rowx, act)
+    assert approx(yx, ref_dot_iq4_xs(rowx, act), 1e-4)
+    let w6 = hex_bytes(CASE_Q6_K)
+    let row6 = Vec.with_capacity<u8>(8u64 * 210u64)
+    for i in 0..4u64 {
+        row6.push_bytes(w6[0..420u64])
+    }
+    let y6 = dot_q6_k_act(row6, act)
+    assert approx(y6, ref_dot_q6_k(row6, act), 1e-4)
+}
+
+test "dot_act8_matches_single_and_act4_bitwise" {
+    let big = make_x(4096)
+    let acts = quantize_act_mul(big, 8u64)
+    let a0 = quantize_act(big[0..512u64])
+    let a1 = quantize_act(big[512u64..1024u64])
+    let a2 = quantize_act(big[1024u64..1536u64])
+    let a3 = quantize_act(big[1536u64..2048u64])
+    let a4 = quantize_act(big[2048u64..2560u64])
+    let a5 = quantize_act(big[2560u64..3072u64])
+    let a6 = quantize_act(big[3072u64..3584u64])
+    let a7 = quantize_act(big[3584u64..4096u64])
+    assert acts.d[14].to_bits() == a7.d[0].to_bits()
+    assert acts.qs_iq[7u64 * 512u64 + 511u64] == a7.qs_iq[511]
+    let w4 = hex_bytes(CASE_Q4_K)
+    for r in 0..2u64 {
+        let row = w4[r * 288u64 .. r * 288u64 + 288u64]
+        let (r0, r1, r2, r3, r4, r5, r6, r7) = dot_q4_k_act8(row, acts, 0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64)
+        assert r0.to_bits() == dot_q4_k_act(row, a0).to_bits()
+        assert r1.to_bits() == dot_q4_k_act(row, a1).to_bits()
+        assert r2.to_bits() == dot_q4_k_act(row, a2).to_bits()
+        assert r3.to_bits() == dot_q4_k_act(row, a3).to_bits()
+        assert r4.to_bits() == dot_q4_k_act(row, a4).to_bits()
+        assert r5.to_bits() == dot_q4_k_act(row, a5).to_bits()
+        assert r6.to_bits() == dot_q4_k_act(row, a6).to_bits()
+        assert r7.to_bits() == dot_q4_k_act(row, a7).to_bits()
+        let (q0, q1, q2, q3, q4, q5, q6, q7) = dot_q4_k_act8(row, acts, 6u64, 1u64, 4u64, 0u64, 7u64, 3u64, 5u64, 2u64)
+        assert q0.to_bits() == r6.to_bits()
+        assert q1.to_bits() == r1.to_bits()
+        assert q2.to_bits() == r4.to_bits()
+        assert q3.to_bits() == r0.to_bits()
+        assert q4.to_bits() == r7.to_bits()
+        assert q5.to_bits() == r3.to_bits()
+        assert q6.to_bits() == r5.to_bits()
+        assert q7.to_bits() == r2.to_bits()
+        let (p0, p1, p2, p3) = dot_q4_k_act4(row, acts, 5u64, 2u64, 7u64, 0u64)
+        assert p0.to_bits() == r5.to_bits()
+        assert p1.to_bits() == r2.to_bits()
+        assert p2.to_bits() == r7.to_bits()
+        assert p3.to_bits() == r0.to_bits()
+    }
+    let wx = hex_bytes(CASE_IQ4_XS)
+    for r in 0..2u64 {
+        let row = wx[r * 272u64 .. r * 272u64 + 272u64]
+        let (r0, r1, r2, r3, r4, r5, r6, r7) = dot_iq4_xs_act8(row, acts, 0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64)
+        assert r0.to_bits() == dot_iq4_xs_act(row, a0).to_bits()
+        assert r1.to_bits() == dot_iq4_xs_act(row, a1).to_bits()
+        assert r2.to_bits() == dot_iq4_xs_act(row, a2).to_bits()
+        assert r3.to_bits() == dot_iq4_xs_act(row, a3).to_bits()
+        assert r4.to_bits() == dot_iq4_xs_act(row, a4).to_bits()
+        assert r5.to_bits() == dot_iq4_xs_act(row, a5).to_bits()
+        assert r6.to_bits() == dot_iq4_xs_act(row, a6).to_bits()
+        assert r7.to_bits() == dot_iq4_xs_act(row, a7).to_bits()
+        let (q0, q1, q2, q3, q4, q5, q6, q7) = dot_iq4_xs_act8(row, acts, 3u64, 6u64, 0u64, 5u64, 2u64, 7u64, 1u64, 4u64)
+        assert q0.to_bits() == r3.to_bits()
+        assert q1.to_bits() == r6.to_bits()
+        assert q2.to_bits() == r0.to_bits()
+        assert q3.to_bits() == r5.to_bits()
+        assert q4.to_bits() == r2.to_bits()
+        assert q5.to_bits() == r7.to_bits()
+        assert q6.to_bits() == r1.to_bits()
+        assert q7.to_bits() == r4.to_bits()
+        let (p0, p1, p2, p3) = dot_iq4_xs_act4(row, acts, 4u64, 7u64, 1u64, 2u64)
+        assert p0.to_bits() == r4.to_bits()
+        assert p1.to_bits() == r7.to_bits()
+        assert p2.to_bits() == r1.to_bits()
+        assert p3.to_bits() == r2.to_bits()
+    }
+}
+
+test "matvec_mul_rows_nv8_bitwise" {
+    let x = make_x(16384)
+    let acts = quantize_act_mul(x, 8u64)
+    let w4 = hex_bytes(CASE_Q4_K)
+    let r4 = Vec.with_capacity<u8>(8u64 * 144u64)
+    for i in 0..4u64 {
+        r4.push_bytes(w4[0..288u64])
+    }
+    let w4b = Vec.with_capacity<u8>(2u64 * 1152u64)
+    w4b.push_bytes(r4)
+    w4b.push_bytes(r4)
+    let ids = [5u64, 0u64, 7u64, 2u64, 4u64, 1u64, 6u64, 3u64]
+    let y8 = Vec.filled<f32>(16u64, 0.0)
+    let ok8 = matvec_mul_rows(GGML_Q4_K, w4b, 2u64, acts, ids, 8u64, mut y8)
+    assert ok8
+    for n in 0..2u64 {
+        for s in 0..8u64 {
+            let ti: u64 = ids[s]
+            let av = quantize_act(x[ti * 2048u64 .. ti * 2048u64 + 2048u64])
+            assert y8[n * 8u64 + s].to_bits() == dot_q4_k_act(r4, av).to_bits()
+        }
+    }
+    for nv in 5..8u64 {
+        let yn = Vec.filled<f32>(2u64 * nv, 0.0)
+        let okn = matvec_mul_rows(GGML_Q4_K, w4b, 2u64, acts, ids, nv, mut yn)
+        assert okn
+        for n in 0..2u64 {
+            for s in 0..nv {
+                let ti: u64 = ids[s]
+                let av = quantize_act(x[ti * 2048u64 .. ti * 2048u64 + 2048u64])
+                assert yn[n * nv + s].to_bits() == dot_q4_k_act(r4, av).to_bits()
+            }
+        }
+    }
+    let y1 = Vec.filled<f32>(2u64, 0.0)
+    let ok1 = matvec_mul_rows(GGML_Q4_K, w4b, 2u64, acts, ids, 1u64, mut y1)
+    assert !ok1
+    let y9 = Vec.filled<f32>(18u64, 0.0)
+    let ids9 = [5u64, 0u64, 7u64, 2u64, 4u64, 1u64, 6u64, 3u64, 0u64]
+    let ok9 = matvec_mul_rows(GGML_Q4_K, w4b, 2u64, acts, ids9, 9u64, mut y9)
+    assert !ok9
+    let wx = hex_bytes(CASE_IQ4_XS)
+    let rx = Vec.with_capacity<u8>(8u64 * 136u64)
+    for i in 0..4u64 {
+        rx.push_bytes(wx[0..272u64])
+    }
+    let wxb = Vec.with_capacity<u8>(2u64 * 1088u64)
+    wxb.push_bytes(rx)
+    wxb.push_bytes(rx)
+    let yx = Vec.filled<f32>(16u64, 0.0)
+    let okx = matvec_mul_rows(GGML_IQ4_XS, wxb, 2u64, acts, ids, 8u64, mut yx)
+    assert okx
+    for n in 0..2u64 {
+        for s in 0..8u64 {
+            let ti: u64 = ids[s]
+            let av = quantize_act(x[ti * 2048u64 .. ti * 2048u64 + 2048u64])
+            assert yx[n * 8u64 + s].to_bits() == dot_iq4_xs_act(rx, av).to_bits()
+        }
+    }
+    let y6 = Vec.filled<f32>(2u64 * 6u64, 0.0)
+    let ok6 = matvec_mul_rows(GGML_IQ4_XS, wxb, 2u64, acts, ids, 6u64, mut y6)
+    assert ok6
+    for n in 0..2u64 {
+        for s in 0..6u64 {
+            let ti: u64 = ids[s]
+            let av = quantize_act(x[ti * 2048u64 .. ti * 2048u64 + 2048u64])
+            assert y6[n * 6u64 + s].to_bits() == dot_iq4_xs_act(rx, av).to_bits()
+        }
+    }
+}
+
+@tag("bench")
+test "report_bench" {
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out(bench_report())?
+    }
+}

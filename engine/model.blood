@@ -1,0 +1,3047 @@
+namespace qwen4blood
+
+pub const GPU_AUTO_HEADROOM_MB: u64 = 1280u64
+pub const GPU_AUTO_CAP_MB: u64 = 7200u64
+
+priv const MOE_MIN_WSUM: f32 = 6.103515625e-5
+
+pub struct ModelStatics {
+    pub hc_attn_norm: Vec<f32>,
+    pub hc_ffn_norm: Vec<f32>,
+    pub attn_q_norm: Vec<f32>,
+    pub attn_k_norm: Vec<f32>,
+    pub idx_q_norm: Vec<f32>,
+    pub idx_k_norm: Vec<f32>,
+    pub ssm_dt_bias: Vec<f32>,
+    pub ssm_a: Vec<f32>,
+    pub ssm_norm: Vec<f32>,
+    pub ssm_conv: Vec<f32>,
+    pub ssm_conv_t: Vec<f32>,
+    pub ple_norm_key: Vec<f32>,
+    pub ple_norm_query: Vec<f32>,
+    pub ple_norm_conv: Vec<f32>,
+    pub ple_conv: Vec<f32>,
+    pub gate_inp_shexp: Vec<f32>,
+    pub out_hc_norm: Vec<f32>,
+    pub nextn_enorm: Vec<f32>,
+    pub nextn_hnorm: Vec<f32>,
+    pub nextn_hc_head_norm: Vec<f32>,
+}
+
+pub struct Model4 {
+    pub store: Model,
+    pub cfg: HParams,
+    pub gpu: GpuTable,
+    pub stat: ModelStatics,
+}
+
+priv fn cache_f32(m: Model, name: str, mut out: [f32]) {
+    if find(m, name) is .Some(_) {
+        load_vec(m, name, mut out)
+    }
+}
+
+pub fn copy_nextn_enorm(m: Model4, mut out: [f32]) {
+    let src: [f32] = m.stat.nextn_enorm.view_of()
+    for i in 0..out.len() { out[i] = src[i] }
+}
+
+pub fn copy_nextn_hnorm(m: Model4, mut out: [f32]) {
+    let src: [f32] = m.stat.nextn_hnorm.view_of()
+    for i in 0..out.len() { out[i] = src[i] }
+}
+
+pub fn load_statics(m: Model, cfg: HParams) -> ModelStatics {
+    let n: u64 = cfg.n_layer_all.to_u64()
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let hd: u64 = cfg.ssm_d_state.to_u64()
+    let nvh: u64 = cfg.ssm_dt_rank.to_u64()
+    let ck: u64 = cfg.ssm_d_conv.to_u64()
+    let ch: u64 = cfg.n_conv_channels().to_u64()
+    let hdim: u64 = cfg.n_embd_head_k.to_u64()
+    let idx_dim: u64 = cfg.indexer_head_size.to_u64()
+    let kk: u64 = cfg.ple_conv_kernel.to_u64()
+    let s: ModelStatics = ModelStatics {
+        hc_attn_norm: Vec.filled<f32>(n * hcd, 0.0),
+        hc_ffn_norm: Vec.filled<f32>(n * hcd, 0.0),
+        attn_q_norm: Vec.filled<f32>(n * hdim, 0.0),
+        attn_k_norm: Vec.filled<f32>(n * hdim, 0.0),
+        idx_q_norm: Vec.filled<f32>(n * idx_dim, 0.0),
+        idx_k_norm: Vec.filled<f32>(n * idx_dim, 0.0),
+        ssm_dt_bias: Vec.filled<f32>(n * nvh, 0.0),
+        ssm_a: Vec.filled<f32>(n * nvh, 0.0),
+        ssm_norm: Vec.filled<f32>(n * hd, 0.0),
+        ssm_conv: Vec.filled<f32>(n * ck * ch, 0.0),
+        ssm_conv_t: Vec.filled<f32>(n * ck * ch, 0.0),
+        ple_norm_key: Vec.filled<f32>(n * hcd, 0.0),
+        ple_norm_query: Vec.filled<f32>(n * hcd, 0.0),
+        ple_norm_conv: Vec.filled<f32>(n * hcd, 0.0),
+        ple_conv: Vec.filled<f32>(n * kk * hcd, 0.0),
+        gate_inp_shexp: Vec.filled<f32>(n * ne, 0.0),
+        out_hc_norm: Vec.filled<f32>(hcd, 0.0),
+        nextn_enorm: Vec.filled<f32>(ne, 0.0),
+        nextn_hnorm: Vec.filled<f32>(hcd, 0.0),
+        nextn_hc_head_norm: Vec.filled<f32>(hcd, 0.0),
+    }
+    for il in 0..n {
+        let b: str = "blk.${il}."
+        let hoff: u64 = il * hcd
+        let qoff: u64 = il * hdim
+        let ioff: u64 = il * idx_dim
+        let voff: u64 = il * nvh
+        let eoff: u64 = il * ne
+        cache_f32(m, "${b}hc_attn_norm.weight", mut s.hc_attn_norm.slice_mut(hoff, hoff + hcd))
+        cache_f32(m, "${b}hc_ffn_norm.weight", mut s.hc_ffn_norm.slice_mut(hoff, hoff + hcd))
+        cache_f32(m, "${b}attn_q_norm.weight", mut s.attn_q_norm.slice_mut(qoff, qoff + hdim))
+        cache_f32(m, "${b}attn_k_norm.weight", mut s.attn_k_norm.slice_mut(qoff, qoff + hdim))
+        cache_f32(m, "${b}indexer.q_norm.weight", mut s.idx_q_norm.slice_mut(ioff, ioff + idx_dim))
+        cache_f32(m, "${b}indexer.k_norm.weight", mut s.idx_k_norm.slice_mut(ioff, ioff + idx_dim))
+        cache_f32(m, "${b}ssm_dt.bias", mut s.ssm_dt_bias.slice_mut(voff, voff + nvh))
+        cache_f32(m, "${b}ssm_a", mut s.ssm_a.slice_mut(voff, voff + nvh))
+        cache_f32(m, "${b}ssm_norm.weight", mut s.ssm_norm.slice_mut(il * hd, (il + 1) * hd))
+        cache_f32(m, "${b}ssm_conv1d.weight", mut s.ssm_conv.slice_mut(il * ck * ch, (il + 1) * ck * ch))
+        cache_f32(m, "${b}ple_norm_key.weight", mut s.ple_norm_key.slice_mut(hoff, hoff + hcd))
+        cache_f32(m, "${b}ple_norm_query.weight", mut s.ple_norm_query.slice_mut(hoff, hoff + hcd))
+        cache_f32(m, "${b}ple_norm_conv.weight", mut s.ple_norm_conv.slice_mut(hoff, hoff + hcd))
+        cache_f32(m, "${b}ple_conv1d.weight", mut s.ple_conv.slice_mut(il * kk * hcd, (il + 1) * kk * hcd))
+        cache_f32(m, "${b}ffn_gate_inp_shexp.weight", mut s.gate_inp_shexp.slice_mut(eoff, eoff + ne))
+        for c in 0..ch {
+            for k in 0..ck {
+                s.ssm_conv_t[il * ck * ch + k * ch + c] = s.ssm_conv[il * ck * ch + c * ck + k]
+            }
+        }
+    }
+    cache_f32(m, "output_hc_norm.weight", mut s.out_hc_norm)
+    cache_f32(m, "blk.40.nextn.enorm.weight", mut s.nextn_enorm)
+    cache_f32(m, "blk.40.nextn.hnorm.weight", mut s.nextn_hnorm)
+    cache_f32(m, "blk.40.nextn.hc_head_norm.weight", mut s.nextn_hc_head_norm)
+    s
+}
+
+pub struct State {
+    pub pos: u64,
+    pub prev_tok: [i64; 2],
+    pub kv: Vec<f32>,
+    pub idx_raw: Vec<f32>,
+    pub idx_pool: Vec<f32>,
+    pub gdn_s: Vec<f32>,
+    pub gdn_conv: Vec<f32>,
+    pub ple_conv: Vec<f32>,
+    pub h_last: Vec<f32>,
+    pub moe_a: Vec<f32>,
+    pub moe_d: Vec<f32>,
+}
+
+pub fn state_new(cfg: HParams) -> State {
+    let n_attn: u64 = cfg.n_attn_layers().to_u64()
+    let n_recr: u64 = cfg.n_recr_layers().to_u64()
+    let idx_raw_n: u64 = 4u64 * n_attn * cfg.indexer_head_size.to_u64()
+    let gdn_s_n: u64 = n_recr * cfg.n_gdn_state().to_u64()
+    let gdn_conv_n: u64 = n_recr * cfg.n_conv_state().to_u64()
+    let ple_n: u64 = cfg.n_ple_hist().to_u64()
+    let moe_a_n: u64 = cfg.n_expert_used.to_u64() * cfg.n_ff_exp.to_u64()
+    let moe_d_n: u64 = cfg.n_expert_used.to_u64() * cfg.n_embd.to_u64()
+    State {
+        pos: 0,
+        prev_tok: [-1, -1],
+        kv: Vec.with_capacity(4096u64),
+        idx_raw: Vec.filled<f32>(idx_raw_n, 0.0),
+        idx_pool: Vec.with_capacity(512u64),
+        gdn_s: Vec.filled<f32>(gdn_s_n, 0.0),
+        gdn_conv: Vec.filled<f32>(gdn_conv_n, 0.0),
+        ple_conv: Vec.filled<f32>(ple_n, 0.0),
+        h_last: Vec.filled<f32>(cfg.n_hc_dim().to_u64(), 0.0),
+        moe_a: Vec.filled<f32>(moe_a_n, 0.0),
+        moe_d: Vec.filled<f32>(moe_d_n, 0.0),
+    }
+}
+
+pub fn load(dir: str) -> Model4 needs { std.sys.Fs } fails { GgufError, std.sys.IoError, std.os.Errno } {
+    let entries = std.sys.Fs.list(dir)?
+    let files: Vec<str> = Vec.new()
+    for e in entries {
+        if e.name.ends_with(".gguf") {
+            files.push(e.name.clone())
+        }
+    }
+    files.sort()
+    if files.len() == 0 {
+        fail GgufError.NoShards
+    }
+    let p0: str = std.path.join(dir, files[0])
+    let cfg: HParams = load_file(p0)?
+    let store: Model = open(dir)?
+    let stat: ModelStatics = load_statics(store, cfg)
+    let m4: Model4 = Model4 { store: store, cfg: cfg, gpu: gpu_new(), stat: stat }
+    if !validate(m4) {
+        let Model4 { store: st, cfg: c } = move m4
+        let _ = c
+        close(move st)
+        fail GgufError.BadTensor
+    }
+    m4
+}
+
+pub fn validate(m: Model4) -> bool {
+    let cfg: HParams = m.cfg
+    let names_g: [str; 6] = ["token_embd.weight", "output.weight", "per_layer_token_embd.weight", "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"]
+    for nm in names_g {
+        if find(m.store, nm) is .None { return false }
+    }
+    for il in 0..cfg.n_layer {
+        let base: str = "blk.${il}."
+        let common: [str; 14] = ["hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight", "hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight", "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"]
+        for nm in common {
+            if find(m.store, "${base}${nm}") is .None { return false }
+        }
+        if cfg.is_recr(il) {
+            let rn: [str; 7] = ["attn_qkv_gate.weight", "ssm_beta_alpha.weight", "ssm_conv1d.weight", "ssm_dt.bias", "ssm_a", "ssm_norm.weight", "ssm_out.weight"]
+            for nm in rn {
+                if find(m.store, "${base}${nm}") is .None { return false }
+            }
+        } else {
+            let an: [str; 10] = ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight", "indexer.q_proj.weight", "indexer.k_proj.weight", "indexer.q_norm.weight", "indexer.k_norm.weight"]
+            for nm in an {
+                if find(m.store, "${base}${nm}") is .None { return false }
+            }
+        }
+        if cfg.is_ple(il) {
+            let pn: [str; 6] = ["ple_key.weight", "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight", "ple_norm_conv.weight", "ple_conv1d.weight"]
+            for nm in pn {
+                if find(m.store, "${base}${nm}") is .None { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn tget(m: Model, name: str) -> TensorRef {
+    let o: Option<TensorRef> = find(m, name)
+    let d: TensorRef = TensorRef { shard: 0, offset: 0, size: 0, kind: Kind.F32, ne0: 1, ne1: 1, ne2: 1, ne3: 1 }
+    o ?? d
+}
+
+priv fn gpu_layer_experts(m: Model4, il: u32) -> bool {
+    if !m.gpu.on { return false }
+    let b: str = "blk.${il}."
+    if !m.gpu.ptrs.contains_str("${b}ffn_gate_exps.weight") { return false }
+    if !m.gpu.ptrs.contains_str("${b}ffn_up_exps.weight") { return false }
+    m.gpu.ptrs.contains_str("${b}ffn_down_exps.weight")
+}
+
+pub fn lin_off(m: Model4, name: str, row0: u64, n_rows: u64, x: [f32], mut out: [f32]) needs { Qk, std.tasks.Tasks } {
+    let t: TensorRef = tget(m.store, name)
+    if m.gpu.on {
+        if m.gpu.ptrs.lookup(name) is .Some(hp) {
+            if row0 + n_rows <= t.ne1 * t.ne2 * t.ne3 {
+                if gpu_gemv_q8(t.kind, hp + row0 * row_bytes(t), t.ne0, n_rows, x, mut out) {
+                    return
+                }
+            }
+        }
+    }
+    let tb: [u8] = tensor_bytes(m.store, t)
+    let rb: u64 = row_bytes(t)
+    let buf = Vec.filled<f32>(t.ne0, 0.0)
+    matvec_quant(t.kind, tb, rb, row0, n_rows, x, mut out, mut buf)
+}
+
+priv fn lin_cpu(m: Model4, name: str, x: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    let t: TensorRef = tget(m.store, name)
+    let tb: [u8] = tensor_bytes(m.store, t)
+    let rb: u64 = row_bytes(t)
+    let row0: u64 = 0
+    let buf = Vec.filled<f32>(t.ne0, 0.0)
+    matvec_quant(t.kind, tb, rb, row0, t.ne1, x, mut out, mut buf)
+}
+
+pub fn lin(m: Model4, name: str, x: [f32], mut out: [f32]) needs { Qk, std.tasks.Tasks } {
+    let t: TensorRef = tget(m.store, name)
+    if m.gpu.on {
+        if m.gpu.ptrs.lookup(name) is .Some(hp) {
+            if gpu_gemv_q8(t.kind, hp, t.ne0, t.ne1, x, mut out) {
+                return
+            }
+        }
+    }
+    lin_off(m, name, 0, t.ne1, x, mut out)
+}
+
+pub fn lding(m: Model, name: str, row: u64, mut out: [f32]) {
+    let t: TensorRef = tget(m, name)
+    let tb: [u8] = tensor_bytes(m, t)
+    let rb: u64 = row_bytes(t)
+    let off: u64 = row * rb
+    let _ = dequant_row(t.kind, tb[off..off + rb], mut out)
+}
+
+pub fn load_vec(m: Model, name: str, mut out: [f32]) {
+    let t: TensorRef = tget(m, name)
+    let tb: [u8] = tensor_bytes(m, t)
+    let rb: u64 = row_bytes(t)
+    let n_rows: u64 = t.ne1 * t.ne2 * t.ne3
+    dequant_vector(t.kind, tb, rb, n_rows, t.ne0, mut out)
+}
+
+pub fn group_norm_gamma(x: [f32], gamma: [f32], ne: u64, hcu: u64, eps: f32, mut out: [f32]) {
+    for s in 0..hcu {
+        let off: u64 = s * ne
+        let ss: f32 = 0.0
+        for e in 0..ne {
+            ss += x[off + e] * x[off + e]
+        }
+        let rr: f32 = 1.0 / (ss / ne.to_f32() + eps).sqrt()
+        for e in 0..ne {
+            out[off + e] = x[off + e] * rr * gamma[off + e]
+        }
+    }
+}
+
+pub fn hc_mix_layer(m: Model4, cfg: HParams, res: [f32], il: u32, ffn: bool) -> (Vec<f32>, Vec<f32>) needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let goff: u64 = il.to_u64() * hcd
+    let gamma: [f32] = if ffn { m.stat.hc_ffn_norm[goff .. goff + hcd] } else { m.stat.hc_attn_norm[goff .. goff + hcd] }
+    let dname: str = if ffn { "blk.${il}.hc_ffn_down_inject.weight" } else { "blk.${il}.hc_attn_down_inject.weight" }
+    let uname: str = if ffn { "blk.${il}.hc_ffn_up.weight" } else { "blk.${il}.hc_attn_up.weight" }
+    let inv_hc: f32 = 1.0 / hcu.to_f32()
+    let mx0 = Vec.filled<f32>(ne, 0.0)
+    let ij0 = Vec.filled<f32>(hcu, 0.0)
+    if m.gpu.on {
+        if m.gpu.ptrs.lookup(dname) is .Some(hd) {
+            if m.gpu.ptrs.lookup(uname) is .Some(hu) {
+                let td: TensorRef = tget(m.store, dname)
+                let tu: TensorRef = tget(m.store, uname)
+                let gid: u32 = if ffn { il * 2u32 + 1u32 } else { il * 2u32 }
+                if gpu_hc_mix(kind_ty(td.kind), hd, td.ne0, td.ne1, kind_ty(tu.kind), hu, tu.ne0, tu.ne1, gamma, res, gid, ne, hcu, eps, inv_hc, mut mx0, mut ij0, true) {
+                    return (mx0, ij0)
+                }
+            }
+        }
+    }
+    let xn = Vec.filled<f32>(hcd, 0.0)
+    group_norm_gamma(res, gamma, ne, hcu, eps, mut xn)
+    let td: TensorRef = tget(m.store, dname)
+    let nd: u64 = td.ne1
+    let r_all = Vec.filled<f32>(nd, 0.0)
+    lin(m, dname, xn, mut r_all)
+    let n_lo: u64 = nd - hcu
+    let lo = Vec.filled<f32>(n_lo, 0.0)
+    for i in 0..n_lo {
+        lo[i] = silu(r_all[i] * inv_hc)
+    }
+    let inject = Vec.filled<f32>(hcu, 0.0)
+    for s in 0..hcu {
+        inject[s] = r_all[n_lo + s] * inv_hc
+    }
+    let gate = Vec.filled<f32>(hcd, 0.0)
+    lin(m, uname, lo, mut gate)
+    let mixed = Vec.filled<f32>(ne, 0.0)
+    for e in 0..ne {
+        let acc: f32 = 0.0
+        for s in 0..hcu {
+            let idx: u64 = s * ne + e
+            acc += xn[idx] * sigmoid(gate[idx])
+        }
+        mixed[e] = acc * inv_hc
+    }
+    (mixed, inject)
+}
+
+priv fn hc_mix_layer_recr_dev(m: Model4, cfg: HParams, mut res: [f32], il: u32) -> (Vec<f32>, Vec<f32>) needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let goff: u64 = il.to_u64() * hcd
+    let gamma: [f32] = m.stat.hc_attn_norm[goff .. goff + hcd]
+    let dname: str = "blk.${il}.hc_attn_down_inject.weight"
+    let uname: str = "blk.${il}.hc_attn_up.weight"
+    let inv_hc: f32 = 1.0 / hcu.to_f32()
+    let mx0 = Vec.filled<f32>(ne, 0.0)
+    let ij0 = Vec.filled<f32>(hcu, 0.0)
+    let empty1: Vec<f32> = Vec.new()
+    let empty2: Vec<f32> = Vec.new()
+    if m.gpu.on {
+        if m.gpu.ptrs.lookup(dname) is .Some(hd) {
+            if m.gpu.ptrs.lookup(uname) is .Some(hu) {
+                let td: TensorRef = tget(m.store, dname)
+                let tu: TensorRef = tget(m.store, uname)
+                let gid: u32 = il * 2u32
+                if gpu_hc_mix_ext(kind_ty(td.kind), hd, td.ne0, td.ne1, kind_ty(tu.kind), hu, tu.ne0, tu.ne1, gamma, res, gid, ne, hcu, eps, inv_hc, mut mx0, mut ij0, true, 0, 0u64, 0u64, 0u64, 0, 0u64, 0u64, 0u64, mut empty1, mut empty2, true) {
+                    return (mx0, ij0)
+                }
+            }
+        }
+    }
+    let st_ok: bool = gpu_hc_res_store(mut res)
+    assert st_ok
+    hc_mix_layer(m, cfg, res, il, false)
+}
+
+priv fn hc_mix_layer_attn(m: Model4, cfg: HParams, mut res: [f32], il: u32, want_q: bool, res_dev: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let idx_dim: u64 = cfg.indexer_head_size.to_u64()
+    let nidx: u64 = cfg.indexer_n_head.to_u64()
+    let nq: u64 = nidx * idx_dim
+    let goff: u64 = il.to_u64() * hcd
+    let gamma: [f32] = m.stat.hc_attn_norm[goff .. goff + hcd]
+    let dname: str = "blk.${il}.hc_attn_down_inject.weight"
+    let uname: str = "blk.${il}.hc_attn_up.weight"
+    let inv_hc: f32 = 1.0 / hcu.to_f32()
+    let mx0 = Vec.filled<f32>(ne, 0.0)
+    let ij0 = Vec.filled<f32>(hcu, 0.0)
+    let kr0 = Vec.filled<f32>(idx_dim, 0.0)
+    let qr0 = if want_q { Vec.filled<f32>(nq, 0.0) } else { Vec.new() }
+    if m.gpu.on {
+        if m.gpu.ptrs.lookup(dname) is .Some(hd) {
+            if m.gpu.ptrs.lookup(uname) is .Some(hu) {
+                if m.gpu.ptrs.lookup("blk.${il}.indexer.k_proj.weight") is .Some(hk) {
+                    let td: TensorRef = tget(m.store, dname)
+                    let tu: TensorRef = tget(m.store, uname)
+                    let tk: TensorRef = tget(m.store, "blk.${il}.indexer.k_proj.weight")
+                    let tq: TensorRef = tget(m.store, "blk.${il}.indexer.q_proj.weight")
+                    let hq: u64 = if want_q { m.gpu.ptrs.lookup("blk.${il}.indexer.q_proj.weight") ?? 0u64 } else { 0u64 }
+                    let ok_k: bool = tk.kind == Kind.BF16 && tk.ne0 == ne && tk.ne1 == idx_dim
+                    let ok_q: bool = !want_q || (hq != 0u64 && tq.kind == Kind.BF16 && tq.ne0 == ne && tq.ne1 == nq)
+                    if ok_k && ok_q {
+                        let gid: u32 = il * 2u32
+                        let ty_e2: i32 = if want_q { 30 } else { 0 }
+                        let w_e2: u64 = if want_q { hq } else { 0u64 }
+                        let n_e2: u64 = if want_q { nq } else { 0u64 }
+                        if gpu_hc_mix_ext(kind_ty(td.kind), hd, td.ne0, td.ne1, kind_ty(tu.kind), hu, tu.ne0, tu.ne1, gamma, res, gid, ne, hcu, eps, inv_hc, mut mx0, mut ij0, true, kind_ty(tk.kind), hk, tk.ne0, idx_dim, ty_e2, w_e2, ne, n_e2, mut kr0, mut qr0, res_dev) {
+                            return (mx0, ij0, kr0, qr0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if res_dev {
+        let st_ok: bool = gpu_hc_res_store(mut res)
+        assert st_ok
+    }
+    let (mxf, ijf) = hc_mix_layer(m, cfg, res, il, false)
+    lin(m, "blk.${il}.indexer.k_proj.weight", mxf, mut kr0)
+    if want_q {
+        lin(m, "blk.${il}.indexer.q_proj.weight", mxf, mut qr0)
+    }
+    (mxf, ijf, kr0, qr0)
+}
+
+priv fn hc_mix_layer_ffn(m: Model4, cfg: HParams, mut res: [f32], il: u32, res_dev: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let n_exp: u64 = cfg.n_expert.to_u64()
+    let goff: u64 = il.to_u64() * hcd
+    let gamma: [f32] = m.stat.hc_ffn_norm[goff .. goff + hcd]
+    let dname: str = "blk.${il}.hc_ffn_down_inject.weight"
+    let uname: str = "blk.${il}.hc_ffn_up.weight"
+    let inv_hc: f32 = 1.0 / hcu.to_f32()
+    let mx0 = Vec.filled<f32>(ne, 0.0)
+    let ij0 = Vec.filled<f32>(hcu, 0.0)
+    let rl0 = Vec.filled<f32>(n_exp, 0.0)
+    let empty: Vec<f32> = Vec.new()
+    if m.gpu.on {
+        if m.gpu.ptrs.lookup(dname) is .Some(hd) {
+            if m.gpu.ptrs.lookup(uname) is .Some(hu) {
+                if m.gpu.ptrs.lookup("blk.${il}.ffn_gate_inp.weight") is .Some(hr) {
+                    let td: TensorRef = tget(m.store, dname)
+                    let tu: TensorRef = tget(m.store, uname)
+                    let tr: TensorRef = tget(m.store, "blk.${il}.ffn_gate_inp.weight")
+                    if tr.kind == Kind.F32 && tr.ne0 == ne && tr.ne1 == n_exp {
+                        let gid: u32 = il * 2u32 + 1u32
+                        if gpu_hc_mix_ext(kind_ty(td.kind), hd, td.ne0, td.ne1, kind_ty(tu.kind), hu, tu.ne0, tu.ne1, gamma, res, gid, ne, hcu, eps, inv_hc, mut mx0, mut ij0, true, kind_ty(tr.kind), hr, tr.ne0, tr.ne1, 0, 0u64, 0u64, 0u64, mut rl0, mut empty, res_dev) {
+                            return (mx0, ij0, rl0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if res_dev {
+        let st_ok: bool = gpu_hc_res_store(mut res)
+        assert st_ok
+    }
+    let (mxf, ijf) = hc_mix_layer(m, cfg, res, il, true)
+    lin(m, "blk.${il}.ffn_gate_inp.weight", mxf, mut rl0)
+    (mxf, ijf, rl0)
+}
+
+pub fn hc_head_mix(m: Model4, cfg: HParams, res: [f32], norm_name: str, down_name: str, up_name: str) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let gamma: [f32] = if norm_name == "blk.40.nextn.hc_head_norm.weight" { m.stat.nextn_hc_head_norm.view_of() } else { m.stat.out_hc_norm.view_of() }
+    let inv_hc: f32 = 1.0 / hcu.to_f32()
+    let mx0 = Vec.filled<f32>(ne, 0.0)
+    let noinj: Vec<f32> = Vec.new()
+    if m.gpu.on {
+        if m.gpu.ptrs.lookup(down_name) is .Some(hd) {
+            if m.gpu.ptrs.lookup(up_name) is .Some(hu) {
+                let td: TensorRef = tget(m.store, down_name)
+                let tu: TensorRef = tget(m.store, up_name)
+                let gid: u32 = if norm_name == "blk.40.nextn.hc_head_norm.weight" { 81u32 } else { 80u32 }
+                if gpu_hc_mix(kind_ty(td.kind), hd, td.ne0, td.ne1, kind_ty(tu.kind), hu, tu.ne0, tu.ne1, gamma, res, gid, ne, hcu, eps, inv_hc, mut mx0, mut noinj, false) {
+                    return mx0
+                }
+            }
+        }
+    }
+    let xn = Vec.filled<f32>(hcd, 0.0)
+    group_norm_gamma(res, gamma, ne, hcu, eps, mut xn)
+    let td: TensorRef = tget(m.store, down_name)
+    let n_lo: u64 = td.ne1
+    let lo = Vec.filled<f32>(n_lo, 0.0)
+    lin(m, down_name, xn, mut lo)
+    for i in 0..n_lo {
+        lo[i] = silu(lo[i] * inv_hc)
+    }
+    let gate = Vec.filled<f32>(hcd, 0.0)
+    lin(m, up_name, lo, mut gate)
+    let mixed = Vec.filled<f32>(ne, 0.0)
+    for e in 0..ne {
+        let acc: f32 = 0.0
+        for s in 0..hcu {
+            let idx: u64 = s * ne + e
+            acc += xn[idx] * sigmoid(gate[idx])
+        }
+        mixed[e] = acc * inv_hc
+    }
+    mixed
+}
+
+pub fn hc_combine(mut res: [f32], block_out: [f32], inject: [f32], ne: u64, hcu: u64) {
+    for s in 0..hcu {
+        let w: f32 = 2.0 * sigmoid(inject[s])
+        for e in 0..ne {
+            res[s * ne + e] += block_out[e] * w
+        }
+    }
+}
+
+priv fn hc_combine_dev(mut res: [f32], inject: [f32], ne: u64, hcu: u64, src_mode: i32, host_src: [f32]) -> bool needs { Qk } {
+    let w = Vec.filled<f32>(hcu, 0.0)
+    for s in 0..hcu { w[s] = 2.0 * sigmoid(inject[s]) }
+    if gpu_hc_combine(ne, hcu, w.view_of(), src_mode, host_src) {
+        return true
+    }
+    if !gpu_hc_res_store(mut res) {
+        return false
+    }
+    if src_mode != 0 || host_src.len() < ne {
+        return false
+    }
+    for s in 0..hcu {
+        let ww: f32 = w[s]
+        for e in 0..ne {
+            res[s * ne + e] += host_src[e] * ww
+        }
+    }
+    gpu_hc_res_load(res)
+}
+
+priv fn moe_kind_kid(k: Kind, xlen: u64) -> u32 {
+    match k {
+        .Q4_K => 12u32
+        .Q5_K => 13u32
+        .Q8_0 => 8u32
+        .IQ4_XS => 23u32
+        .Q6_K => if xlen >= 1024u64 { 14u32 } else { 0u32 }
+        _ => 0u32
+    }
+}
+
+priv fn moe_kind_bytes(k: Kind) -> u64 {
+    match k {
+        .Q4_K => BLOCK_Q4_K
+        .Q5_K => BLOCK_Q5_K
+        .Q6_K => BLOCK_Q6_K
+        .Q8_0 => 8u64 * BLOCK_Q8_0
+        .IQ4_XS => BLOCK_IQ4_XS
+        _ => 0u64
+    }
+}
+
+priv fn moe_chunk(rows: u64, seg: u64, width: u64) -> u64 {
+    let target: u64 = width * 4u64
+    let c: u64 = (rows + target - 1u64) / target
+    let lo: u64 = if c < 8u64 { 8u64 } else { c }
+    let want: u64 = if lo > 128u64 { 128u64 } else { lo }
+    if want <= seg && seg % want == 0u64 {
+        return want
+    }
+    let k: u64 = want
+    while k > 8u64 {
+        k -= 1u64
+        if k <= seg && seg % k == 0u64 {
+            return k
+        }
+    }
+    seg
+}
+
+priv fn moe_experts_flat(cur: [f32], n_ff: u64, ne: u64, sel: [u32], wsplit: [f32], bg: [u8], bu: [u8], bd: [u8], rg: u64, ru: u64, rd: u64, gk: Kind, uk: Kind, dk: Kind, mut a_all: [f32], mut down_all: [f32], mut out: [f32]) -> bool needs { std.tasks.Tasks } {
+    let n_used: u64 = sel.len()
+    let width: u64 = std.tasks.Tasks.width()
+    if width <= 1u64 || n_used < 2u64 { return false }
+    if n_ff % QK_K != 0u64 || ne % QK_K != 0u64 { return false }
+    let gid: u32 = moe_kind_kid(gk, ne)
+    let uid: u32 = moe_kind_kid(uk, ne)
+    let did: u32 = moe_kind_kid(dk, n_ff)
+    if gid == 0u32 || uid == 0u32 || did == 0u32 { return false }
+    let gb: u64 = ne / QK_K
+    let db: u64 = n_ff / QK_K
+    if rg != gb * moe_kind_bytes(gk) { return false }
+    if ru != gb * moe_kind_bytes(uk) { return false }
+    if rd != db * moe_kind_bytes(dk) { return false }
+    let cg: u64 = moe_chunk(n_used * n_ff, n_ff, width)
+    if cg > 128u64 || cg == 0u64 { return false }
+    let cd: u64 = moe_chunk(n_used * ne, ne, width)
+    if cd == 0u64 { return false }
+    if a_all.len() < n_used * n_ff || down_all.len() < n_used * ne { return false }
+    let cur_act: Act = quantize_act(cur)
+    let cpg: u64 = n_ff / cg
+    std.tasks.par_for_chunks_mut(mut a_all, cg, |ci, mut ac| {
+        let j: u64 = ci / cpg
+        let rc: u64 = ci % cpg
+        let e: u64 = sel[j].to_u64()
+        let row0: u64 = e * n_ff + rc * cg
+        let n: u64 = ac.len()
+        let wc0: [u8] = bg[row0 * rg .. row0 * rg + n * rg]
+        let wc1: [u8] = bu[row0 * ru .. row0 * ru + n * ru]
+        let tmp: [f32; 128] = [0.0; 128]
+        let _ = matvec_act(gid, wc0, n, cur_act, mut ac)
+        let _ = matvec_act(uid, wc1, n, cur_act, mut tmp)
+        for i in 0..n {
+            ac[i] = silu(ac[i]) * tmp[i]
+        }
+    })
+    let acts: Vec<Act> = if width > 1u64 {
+        let idx = Vec.filled<u64>(n_used, 0)
+        for j in 0..n_used {
+            idx[j] = j
+        }
+        std.tasks.par_map(idx.view_of(), |j| {
+            let a_sl: [f32] = a_all[j * n_ff .. (j + 1u64) * n_ff]
+            quantize_act(a_sl)
+        })
+    } else {
+        let acts = Vec.with_capacity<Act>(n_used)
+        for j in 0..n_used {
+            let a_sl: [f32] = a_all[j * n_ff .. (j + 1u64) * n_ff]
+            acts.push(quantize_act(a_sl))
+        }
+        acts
+    }
+    let dpj: u64 = ne / cd
+    std.tasks.par_for_chunks_mut(mut down_all, cd, |ci, mut yc| {
+        let j: u64 = ci / dpj
+        let rc: u64 = ci % dpj
+        let e: u64 = sel[j].to_u64()
+        let row0: u64 = e * ne + rc * cd
+        let n: u64 = yc.len()
+        let wc: [u8] = bd[row0 * rd .. row0 * rd + n * rd]
+        let _ = matvec_act(did, wc, n, acts[j], mut yc)
+        let wj: f32 = wsplit[j]
+        for i in 0..n {
+            yc[i] = yc[i] * wj
+        }
+    })
+    for j in 0..n_used {
+        let off: u64 = j * ne
+        for i in 0..ne {
+            out[i] += down_all[off + i]
+        }
+    }
+    true
+}
+
+priv fn moe_experts_par(cur: [f32], n_ff: u64, ne: u64, sel: [u32], wsplit: [f32], bg: [u8], bu: [u8], bd: [u8], rg: u64, ru: u64, rd: u64, gk: Kind, uk: Kind, dk: Kind, gk0: u64, uk0: u64, dk0: u64, mut st: State, mut out: [f32]) needs { std.tasks.Tasks } {
+    let n_used: u64 = sel.len()
+    if gk0 == ne && uk0 == ne && dk0 == n_ff {
+        let a_sl = st.moe_a.slice_mut(0, n_used * n_ff)
+        let d_sl = st.moe_d.slice_mut(0, n_used * ne)
+        if moe_experts_flat(cur, n_ff, ne, sel, wsplit, bg, bu, bd, rg, ru, rd, gk, uk, dk, mut a_sl, mut d_sl, mut out) {
+            return
+        }
+    }
+    let down_all = Vec.filled<f32>(n_used * ne, 0.0)
+    std.tasks.par_for_chunks_mut(mut down_all, ne, |j, mut dchunk| {
+        let e: u64 = sel[j].to_u64()
+        let g = Vec.filled<f32>(n_ff, 0.0)
+        let u = Vec.filled<f32>(n_ff, 0.0)
+        let a = Vec.filled<f32>(n_ff, 0.0)
+        let k1 = Vec.filled<f32>(gk0, 0.0)
+        let k2 = Vec.filled<f32>(uk0, 0.0)
+        let k3 = Vec.filled<f32>(dk0, 0.0)
+        matvec_quant(gk, bg, rg, e * n_ff, n_ff, cur, mut g, mut k1)
+        matvec_quant(uk, bu, ru, e * n_ff, n_ff, cur, mut u, mut k2)
+        for i in 0..n_ff {
+            a[i] = silu(g[i]) * u[i]
+        }
+        matvec_quant(dk, bd, rd, e * ne, ne, a, mut dchunk, mut k3)
+        let wj: f32 = wsplit[j]
+        for i in 0..ne {
+            dchunk[i] = dchunk[i] * wj
+        }
+    })
+    for j in 0..n_used {
+        let off: u64 = j * ne
+        for i in 0..ne {
+            out[i] += down_all[off + i]
+        }
+    }
+}
+
+pub fn moe_ffn(m: Model4, cfg: HParams, cur: [f32], il: u32, mut st: State) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let n_exp: u64 = cfg.n_expert.to_u64()
+    let logits = Vec.filled<f32>(n_exp, 0.0)
+    lin(m, "blk.${il}.ffn_gate_inp.weight", cur, mut logits)
+    moe_ffn_logits(m, cfg, cur, il, move logits, mut st)
+}
+
+priv fn moe_ffn_logits(m: Model4, cfg: HParams, cur: [f32], il: u32, move pre_logits: Vec<f32>, mut st: State) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let n_exp: u64 = cfg.n_expert.to_u64()
+    let n_used: u64 = cfg.n_expert_used.to_u64()
+    let n_ff: u64 = cfg.n_ff_exp.to_u64()
+    let logits: Vec<f32> = pre_logits
+    let soff_0: u64 = il.to_u64() * ne
+    let sgv_0: [f32] = m.stat.gate_inp_shexp[soff_0 .. soff_0 + ne]
+    let sd_0: f32 = 0.0
+    for i in 0..ne { sd_0 += sgv_0[i] * cur[i] }
+    let sg: f32 = sigmoid(sd_0)
+    softmax(mut logits)
+    let used = Vec.filled<u8>(n_exp, 0)
+    let sel = Vec.filled<u32>(n_used, 0)
+    topk_select(logits, cfg.n_expert_used, mut sel, mut used)
+    let ws = Vec.filled<f32>(n_used, 0.0)
+    let wsum: f32 = 0.0
+    for j in 0..n_used {
+        let wv: f32 = logits[sel[j].to_u64()]
+        ws[j] = wv
+        wsum += wv
+    }
+    if wsum < MOE_MIN_WSUM { wsum = MOE_MIN_WSUM }
+    let wsplit = Vec.filled<f32>(n_used, 0.0)
+    for j in 0..n_used {
+        wsplit[j] = ws[j] / wsum
+    }
+    let out = Vec.filled<f32>(ne, 0.0)
+    let shexp_launched: bool = false
+    if m.gpu.on && !gpu_layer_experts(m, il) {
+        let sgn: str = "blk.${il}.ffn_gate_shexp.weight"
+        let sun: str = "blk.${il}.ffn_up_shexp.weight"
+        let sdn: str = "blk.${il}.ffn_down_shexp.weight"
+        let hgs: u64 = m.gpu.ptrs.lookup(sgn) ?? 0u64
+        let hus: u64 = m.gpu.ptrs.lookup(sun) ?? 0u64
+        let hds: u64 = m.gpu.ptrs.lookup(sdn) ?? 0u64
+        if hgs != 0u64 && hus != 0u64 && hds != 0u64 {
+            let tgs: TensorRef = tget(m.store, sgn)
+            let tus: TensorRef = tget(m.store, sun)
+            let tds: TensorRef = tget(m.store, sdn)
+            if tgs.kind == tus.kind && tgs.ne0 == ne && tgs.ne1 == n_ff && tus.ne0 == ne && tus.ne1 == n_ff && tds.ne0 == n_ff && tds.ne1 == ne {
+                let soff_f: u64 = il.to_u64() * ne
+                let sgv_f: [f32] = m.stat.gate_inp_shexp[soff_f .. soff_f + ne]
+                let sd_f: f32 = 0.0
+                for i in 0..ne { sd_f += sgv_f[i] * cur[i] }
+                let sg_f: f32 = sigmoid(sd_f)
+                if gpu_shexp_launch(kind_ty(tgs.kind), hgs, hus, tgs.ne0, tgs.ne1, kind_ty(tds.kind), hds, tds.ne0, tds.ne1, sg_f, cur) {
+                    shexp_launched = true
+                }
+            }
+        }
+    }
+    if gpu_layer_experts(m, il) {
+        let gname: str = "blk.${il}.ffn_gate_exps.weight"
+        let uname: str = "blk.${il}.ffn_up_exps.weight"
+        let dname: str = "blk.${il}.ffn_down_exps.weight"
+        let sgname: str = "blk.${il}.ffn_gate_shexp.weight"
+        let suname: str = "blk.${il}.ffn_up_shexp.weight"
+        let sdname: str = "blk.${il}.ffn_down_shexp.weight"
+        let tg: TensorRef = tget(m.store, gname)
+        let tu: TensorRef = tget(m.store, uname)
+        let td: TensorRef = tget(m.store, dname)
+        let tgs: TensorRef = tget(m.store, sgname)
+        let tus: TensorRef = tget(m.store, suname)
+        let tds: TensorRef = tget(m.store, sdname)
+        let hg: u64 = m.gpu.ptrs.lookup(gname) ?? 0u64
+        let hu: u64 = m.gpu.ptrs.lookup(uname) ?? 0u64
+        let hd: u64 = m.gpu.ptrs.lookup(dname) ?? 0u64
+        let hgs: u64 = m.gpu.ptrs.lookup(sgname) ?? 0u64
+        let hus: u64 = m.gpu.ptrs.lookup(suname) ?? 0u64
+        let hds: u64 = m.gpu.ptrs.lookup(sdname) ?? 0u64
+        let ok_shapes: bool = tgs.kind == tus.kind && tgs.ne0 == tg.ne0 && tgs.ne1 == tg.ne1 && tds.ne0 == td.ne0 && tds.ne1 == td.ne1 && td.ne0 == tg.ne1
+        let has_s: bool = hgs != 0u64 && hus != 0u64 && hds != 0u64 && ok_shapes
+        if hg != 0u64 && hu != 0u64 && hd != 0u64 && has_s && tg.kind == tu.kind {
+            let soff_f: u64 = il.to_u64() * ne
+            let sgv_f: [f32] = m.stat.gate_inp_shexp[soff_f .. soff_f + ne]
+            let sd_f: f32 = 0.0
+            if has_s {
+                for i in 0..ne { sd_f += sgv_f[i] * cur[i] }
+            }
+            let sg_f: f32 = if has_s { sigmoid(sd_f) } else { 0.0 }
+            if gpu_moe_ffn(kind_ty(tg.kind), hg, hu, tg.ne0, tg.ne1, kind_ty(td.kind), hd, td.ne0, td.ne1, sel, wsplit, kind_ty(tgs.kind), hgs, hus, tgs.ne0, kind_ty(tds.kind), hds, tds.ne0, sg_f, has_s, cur, mut out) {
+                return out
+            }
+        }
+    }
+    let gate: Vec<f32> = Vec.new()
+    let up: Vec<f32> = Vec.new()
+    let act: Vec<f32> = Vec.new()
+    let down: Vec<f32> = Vec.new()
+    let nthreads: u64 = std.tasks.Tasks.width()
+    if nthreads > 1u64 && n_used >= 2u64 && !gpu_layer_experts(m, il) {
+        let tg: TensorRef = tget(m.store, "blk.${il}.ffn_gate_exps.weight")
+        let tu: TensorRef = tget(m.store, "blk.${il}.ffn_up_exps.weight")
+        let td: TensorRef = tget(m.store, "blk.${il}.ffn_down_exps.weight")
+        let bg: [u8] = tensor_bytes(m.store, tg)
+        let bu: [u8] = tensor_bytes(m.store, tu)
+        let bd: [u8] = tensor_bytes(m.store, td)
+        let rg: u64 = row_bytes(tg)
+        let ru: u64 = row_bytes(tu)
+        let rd: u64 = row_bytes(td)
+        let gk: Kind = tg.kind
+        let uk: Kind = tu.kind
+        let dk: Kind = td.kind
+        let gk0: u64 = tg.ne0
+        let uk0: u64 = tu.ne0
+        let dk0: u64 = td.ne0
+        moe_experts_par(cur, n_ff, ne, sel, wsplit, bg, bu, bd, rg, ru, rd, gk, uk, dk, gk0, uk0, dk0, mut st, mut out)
+        gate = Vec.filled<f32>(n_ff, 0.0)
+        up = Vec.filled<f32>(n_ff, 0.0)
+        act = Vec.filled<f32>(n_ff, 0.0)
+        down = Vec.filled<f32>(ne, 0.0)
+    } else {
+        gate = Vec.filled<f32>(n_ff, 0.0)
+        up = Vec.filled<f32>(n_ff, 0.0)
+        act = Vec.filled<f32>(n_ff, 0.0)
+        down = Vec.filled<f32>(ne, 0.0)
+        for j in 0..n_used {
+            let e: u64 = sel[j].to_u64()
+            lin_off(m, "blk.${il}.ffn_gate_exps.weight", e * n_ff, n_ff, cur, mut gate)
+            lin_off(m, "blk.${il}.ffn_up_exps.weight", e * n_ff, n_ff, cur, mut up)
+            for i in 0..n_ff { act[i] = silu(gate[i]) * up[i] }
+            lin_off(m, "blk.${il}.ffn_down_exps.weight", e * ne, ne, act, mut down)
+            let wj: f32 = wsplit[j]
+            for i in 0..ne { out[i] += down[i] * wj }
+        }
+    }
+    if shexp_launched {
+        if gpu_shexp_result(mut down) {
+            for i in 0..ne { out[i] += down[i] }
+            return out
+        }
+    }
+    lin(m, "blk.${il}.ffn_gate_shexp.weight", cur, mut gate)
+    lin(m, "blk.${il}.ffn_up_shexp.weight", cur, mut up)
+    for i in 0..n_ff { act[i] = silu(gate[i]) * up[i] }
+    lin(m, "blk.${il}.ffn_down_shexp.weight", act, mut down)
+    for i in 0..ne { out[i] += down[i] * sg }
+    out
+}
+
+priv fn gdn_layer_tail_dev(m: Model4, cfg: HParams, cur: [f32], mut st: State, il: u32) -> bool needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let kd: u64 = cfg.n_key_dim().to_u64()
+    let vd: u64 = cfg.n_value_dim().to_u64()
+    let ch: u64 = cfg.n_conv_channels().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let hd: u64 = cfg.ssm_d_state.to_u64()
+    let nkh: u64 = cfg.ssm_n_group.to_u64()
+    let nvh: u64 = cfg.ssm_dt_rank.to_u64()
+    let ck: u32 = cfg.ssm_d_conv
+    let voff: u64 = il.to_u64() * nvh
+    let dt: [f32] = m.stat.ssm_dt_bias[voff .. voff + nvh]
+    let av: [f32] = m.stat.ssm_a[voff .. voff + nvh]
+    let cwlen: u64 = ck.to_u64() * ch
+    let cwoff: u64 = il.to_u64() * cwlen
+    let ri: u64 = cfg.recr_index(il).to_u64()
+    let conv_sz: u64 = cfg.n_conv_state().to_u64()
+    let coff: u64 = ri * conv_sz
+    let gs: u64 = cfg.n_gdn_state().to_u64()
+    let soff: u64 = ri * gs
+    let noff: u64 = il.to_u64() * hd
+    let gamma: [f32] = m.stat.ssm_norm[noff .. noff + hd]
+    if m.gpu.on && ck == 4u32 && hd == 128u64 && ne % 256u64 == 0u64 && vd % 256u64 == 0u64 {
+        let qnm: str = "blk.${il}.attn_qkv_gate.weight"
+        let snm: str = "blk.${il}.ssm_out.weight"
+        if m.gpu.ptrs.lookup(qnm) is .Some(hq) {
+            if m.gpu.ptrs.lookup(snm) is .Some(hs) {
+                let tq: TensorRef = tget(m.store, qnm)
+                let ts: TensorRef = tget(m.store, snm)
+                let wt: [f32] = m.stat.ssm_conv_t[cwoff .. cwoff + cwlen]
+                let sl = st.gdn_s.slice_mut(soff, soff + gs)
+                let hist = st.gdn_conv.slice_mut(coff, coff + conv_sz)
+                if gpu_gdn_tail_prep(ri.to_u32(), kind_ty(tq.kind), hq, tq.ne0, tq.ne1, cur, kind_ty(ts.kind), hs, ts.ne0, ts.ne1, wt, gamma, sl, hist, nkh.to_u32(), nvh.to_u32(), eps, if st.pos == 0u64 { 2 } else { 0 }) {
+                    let ba = Vec.filled<f32>(2 * nvh, 0.0)
+                    lin_cpu(m, "blk.${il}.ssm_beta_alpha.weight", cur, mut ba)
+                    let beta = Vec.filled<f32>(nvh, 0.0)
+                    for h in 0..nvh { beta[h] = sigmoid(ba[h]) }
+                    let g = Vec.filled<f32>(nvh, 0.0)
+                    for h in 0..nvh { g[h] = softplus(ba[nvh + h] + dt[h]) * av[h] }
+                    let _ = kd
+                    if gpu_gdn_tail_finish_d(ri.to_u32(), g, beta, nvh.to_u32(), eps) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn gdn_layer(m: Model4, cfg: HParams, cur: [f32], mut st: State, il: u32) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let kd: u64 = cfg.n_key_dim().to_u64()
+    let vd: u64 = cfg.n_value_dim().to_u64()
+    let ch: u64 = cfg.n_conv_channels().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let hd: u64 = cfg.ssm_d_state.to_u64()
+    let nkh: u64 = cfg.ssm_n_group.to_u64()
+    let nvh: u64 = cfg.ssm_dt_rank.to_u64()
+    let ck: u32 = cfg.ssm_d_conv
+    let voff: u64 = il.to_u64() * nvh
+    let dt: [f32] = m.stat.ssm_dt_bias[voff .. voff + nvh]
+    let av: [f32] = m.stat.ssm_a[voff .. voff + nvh]
+    let cwlen: u64 = ck.to_u64() * ch
+    let cwoff: u64 = il.to_u64() * cwlen
+    let ri: u64 = cfg.recr_index(il).to_u64()
+    let conv_sz: u64 = cfg.n_conv_state().to_u64()
+    let coff: u64 = ri * conv_sz
+    let gs: u64 = cfg.n_gdn_state().to_u64()
+    let soff: u64 = ri * gs
+    let noff: u64 = il.to_u64() * hd
+    let gamma: [f32] = m.stat.ssm_norm[noff .. noff + hd]
+    if m.gpu.on && ck == 4u32 && hd == 128u64 && ne % 256u64 == 0u64 && vd % 256u64 == 0u64 {
+        let qnm: str = "blk.${il}.attn_qkv_gate.weight"
+        let snm: str = "blk.${il}.ssm_out.weight"
+        let bnm: str = "blk.${il}.ssm_beta_alpha.weight"
+        if m.gpu.ptrs.lookup(qnm) is .Some(hq) {
+            if m.gpu.ptrs.lookup(snm) is .Some(hs) {
+                if m.gpu.ptrs.lookup(bnm) is .Some(hb) {
+                    let tq: TensorRef = tget(m.store, qnm)
+                    let ts: TensorRef = tget(m.store, snm)
+                    let tb: TensorRef = tget(m.store, bnm)
+                    if kind_ty(tb.kind) == 8i32 {
+                        let wt: [f32] = m.stat.ssm_conv_t[cwoff .. cwoff + cwlen]
+                        let sl = st.gdn_s.slice_mut(soff, soff + gs)
+                        let hist = st.gdn_conv.slice_mut(coff, coff + conv_sz)
+                        let out = Vec.filled<f32>(ne, 0.0)
+                        if gpu_gdn_tail_run(ri.to_u32(), kind_ty(tq.kind), hq, tq.ne0, tq.ne1, cur, kind_ty(tb.kind), hb, tb.ne0, tb.ne1, dt, av, kind_ty(ts.kind), hs, ts.ne0, ts.ne1, wt, gamma, mut sl, mut hist, nkh.to_u32(), nvh.to_u32(), eps, if st.pos == 0u64 { 2 } else { 0 }, mut out) {
+                            return out
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let ba = Vec.filled<f32>(2 * nvh, 0.0)
+    lin(m, "blk.${il}.ssm_beta_alpha.weight", cur, mut ba)
+    let beta = Vec.filled<f32>(nvh, 0.0)
+    for h in 0..nvh { beta[h] = sigmoid(ba[h]) }
+    let g = Vec.filled<f32>(nvh, 0.0)
+    for h in 0..nvh { g[h] = softplus(ba[nvh + h] + dt[h]) * av[h] }
+    let qkvz = Vec.filled<f32>(2 * kd + 2 * vd, 0.0)
+    lin(m, "blk.${il}.attn_qkv_gate.weight", cur, mut qkvz)
+    let conv_out = Vec.filled<f32>(ch, 0.0)
+    let hist = st.gdn_conv.slice_mut(coff, coff + conv_sz)
+    if m.gpu.on {
+        let hex: i32 = gpu_gdn_hist_export(ri.to_u32(), hist)
+        assert hex >= 0
+    }
+    if ck == 4u32 {
+        let wt: [f32] = m.stat.ssm_conv_t[cwoff .. cwoff + cwlen]
+        gdn_conv4_silu_hist(mut hist, qkvz[0..ch], wt, ch, mut conv_out)
+    } else {
+        let cw: [f32] = m.stat.ssm_conv[cwoff .. cwoff + cwlen]
+        ssm_conv1d_step(hist, qkvz[0..ch], cw, cfg.n_conv_channels(), ck, mut conv_out)
+        let rows: u64 = (ck - 1).to_u64()
+        for i in 0..(rows - 1) * ch { hist[i] = hist[i + ch] }
+        for c in 0..ch { hist[(rows - 1) * ch + c] = qkvz[c] }
+        for i in 0..ch { conv_out[i] = silu(conv_out[i]) }
+    }
+    if m.gpu.on { gpu_gdn_hist_dirty(ri.to_u32()) }
+    let qn = Vec.filled<f32>(kd, 0.0)
+    let kn = Vec.filled<f32>(kd, 0.0)
+    gdn_qk_l2norm(conv_out[0..kd], eps, nkh, hd, mut qn)
+    gdn_qk_l2norm(conv_out[kd..2u64 * kd], eps, nkh, hd, mut kn)
+    let vv: [f32] = conv_out[2u64 * kd .. 2u64 * kd + vd]
+    let gdn_out = Vec.filled<f32>(vd, 0.0)
+    let sl = st.gdn_s.slice_mut(soff, soff + gs)
+    let delta = Vec.filled<f32>(hd, 0.0)
+    let gdn_gpu_ok: bool = false
+    if m.gpu.on {
+        if gpu_gdn(ri.to_u32(), qn, kn, vv, g, beta, mut sl, mut gdn_out, cfg.ssm_d_state, cfg.ssm_n_group, cfg.ssm_dt_rank, if st.pos == 0u64 { 2 } else { 0 }) {
+            gdn_gpu_ok = true
+        }
+    }
+    if !gdn_gpu_ok {
+        let ex: i32 = gpu_gdn_export(ri.to_u32(), mut sl)
+        assert ex >= 0
+        gdn_step(qn, kn, vv, g, beta, mut sl, mut gdn_out, cfg.ssm_d_state, cfg.ssm_n_group, cfg.ssm_dt_rank, mut delta)
+    }
+    let gated = Vec.filled<f32>(vd, 0.0)
+    let zbase: u64 = 2u64 * kd + vd
+    gdn_gate_rows(gdn_out, gamma, qkvz[zbase .. zbase + vd], eps, nvh, hd, mut gated)
+    let out = Vec.filled<f32>(ne, 0.0)
+    lin(m, "blk.${il}.ssm_out.weight", gated, mut out)
+    out
+}
+
+priv fn gpu_attn_fused(m: Model4, cfg: HParams, cur: [f32], mut st: State, il: u32, pos: u32, ar: u64, n_attn: u64, allowed: [u8], qn_w: [f32], kn_w: [f32], cos_v: [f32], sin_v: [f32], mut out: [f32], dev: bool) -> bool needs { Qk } {
+    if !m.gpu.on { return false }
+    let b: str = "blk.${il}."
+    let wq: u64 = 0
+    let wk: u64 = 0
+    let wv: u64 = 0
+    let wo: u64 = 0
+    let have: u64 = 0
+    if m.gpu.ptrs.lookup("${b}attn_q.weight") is .Some(v) {
+        wq = v
+        have += 1
+    }
+    if m.gpu.ptrs.lookup("${b}attn_k.weight") is .Some(v) {
+        wk = v
+        have += 1
+    }
+    if m.gpu.ptrs.lookup("${b}attn_v.weight") is .Some(v) {
+        wv = v
+        have += 1
+    }
+    if m.gpu.ptrs.lookup("${b}attn_output.weight") is .Some(v) {
+        wo = v
+        have += 1
+    }
+    if have < 4u64 { return false }
+    let tq: TensorRef = tget(m.store, "${b}attn_q.weight")
+    let tk: TensorRef = tget(m.store, "${b}attn_k.weight")
+    let tv: TensorRef = tget(m.store, "${b}attn_v.weight")
+    let to: TensorRef = tget(m.store, "${b}attn_output.weight")
+    let nkvh: u64 = cfg.n_head_kv.to_u64()
+    let hdim: u64 = cfg.n_embd_head_k.to_u64()
+    let kvlay: u64 = 2 * nkvh * hdim
+    let kv_stride: u64 = n_attn * kvlay
+    let kbase: u64 = ar * kvlay
+    let vbase: u64 = kbase + nkvh * hdim
+    let kq_scale: f32 = 1.0 / hdim.to_f32().sqrt()
+    let old_len: u64 = st.kv.len()
+    for i in 0..kvlay { st.kv.push(0.0) }
+    let kvsl = st.kv.slice_mut(0, st.kv.len())
+    let attn_slot: u32 = if il == 40u32 { 10u32 } else { ar.to_u32() }
+    let ok: bool = if dev { gpu_attn_layer_dev(attn_slot, cur, kind_ty(tq.kind), wq, kind_ty(tk.kind), wk, kind_ty(tv.kind), wv, kind_ty(to.kind), wo, qn_w, kn_w, cos_v, sin_v, cfg.n_head, cfg.n_head_kv, cfg.n_embd_head_k, cfg.n_rot, cfg.f_norm_rms_eps, kq_scale, pos, allowed, mut kvsl, kv_stride, kbase, vbase, mut out, pos == 0u32) } else { gpu_attn_layer(attn_slot, cur, kind_ty(tq.kind), wq, kind_ty(tk.kind), wk, kind_ty(tv.kind), wv, kind_ty(to.kind), wo, qn_w, kn_w, cos_v, sin_v, cfg.n_head, cfg.n_head_kv, cfg.n_embd_head_k, cfg.n_rot, cfg.f_norm_rms_eps, kq_scale, pos, allowed, mut kvsl, kv_stride, kbase, vbase, mut out, pos == 0u32) }
+    if ok { return true }
+    st.kv = st.kv.slice(0, old_len)
+    false
+}
+
+pub fn attn_layer(m: Model4, cfg: HParams, cur: [f32], mut st: State, il: u32, pos: u32, ar: u64, n_attn: u64) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let no_k: Vec<f32> = Vec.new()
+    let no_q: Vec<f32> = Vec.new()
+    let (r, _) = attn_layer_r(m, cfg, cur, mut st, il, pos, ar, n_attn, move no_k, move no_q, false)
+    r
+}
+
+priv fn attn_layer_r(m: Model4, cfg: HParams, cur: [f32], mut st: State, il: u32, pos: u32, ar: u64, n_attn: u64, move pre_kraw: Vec<f32>, move pre_qraw: Vec<f32>, dev: bool) -> (Vec<f32>, bool) needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let nhead: u64 = cfg.n_head.to_u64()
+    let nkvh: u64 = cfg.n_head_kv.to_u64()
+    let hdim: u64 = cfg.n_embd_head_k.to_u64()
+    let idx_dim: u64 = cfg.indexer_head_size.to_u64()
+    let nidx: u64 = cfg.indexer_n_head.to_u64()
+    let nrot: u32 = cfg.n_rot
+    let eps: f32 = cfg.f_norm_rms_eps
+    let half: u64 = (nrot / 2).to_u64()
+    let cos_v = Vec.filled<f32>(half, 0.0)
+    let sin_v = Vec.filled<f32>(half, 0.0)
+    rope_cos_sin(pos, nrot, cfg.rope_freq_base, mut cos_v, mut sin_v)
+    let n_kv: u32 = pos + 1u32
+    let n_pool: u64 = ((pos + 1u32) / 4u32).to_u64()
+    let sc_len: u64 = if n_pool > 0 { n_pool } else { 1 }
+    let need_scores: bool = n_pool > (cfg.indexer_top_k / cfg.indexer_kpool).to_u64()
+    let scores = Vec.filled<f32>(sc_len, 0.0)
+    let ioff: u64 = il.to_u64() * idx_dim
+    let tmp128 = Vec.filled<f32>(idx_dim, 0.0)
+    let roped = Vec.filled<f32>(idx_dim, 0.0)
+    let kraw: Vec<f32> = pre_kraw
+    if kraw.len() != idx_dim {
+        kraw = Vec.filled<f32>(idx_dim, 0.0)
+        lin(m, "blk.${il}.indexer.k_proj.weight", cur, mut kraw)
+    }
+    let slot: u64 = (pos % 4).to_u64()
+    let roff: u64 = (slot * n_attn + ar) * idx_dim
+    for i in 0..idx_dim { st.idx_raw[roff + i] = kraw[i] }
+    if slot == 3 {
+        let mean = Vec.filled<f32>(idx_dim, 0.0)
+        for s2 in 0..4u64 {
+            let o2: u64 = (s2 * n_attn + ar) * idx_dim
+            for i in 0..idx_dim { mean[i] += st.idx_raw[o2 + i] }
+        }
+        for i in 0..idx_dim { mean[i] = mean[i] * 0.25 }
+        let knorm_w: [f32] = m.stat.idx_k_norm[ioff .. ioff + idx_dim]
+        rmsnorm_row(mean, knorm_w, eps, mut tmp128)
+        let bpos: u32 = pos - 3u32
+        let c2 = Vec.filled<f32>(half, 0.0)
+        let s2v = Vec.filled<f32>(half, 0.0)
+        rope_cos_sin(bpos, nrot, cfg.rope_freq_base, mut c2, mut s2v)
+        rope_apply(tmp128, nrot, c2, s2v, mut roped)
+        for i in 0..idx_dim { st.idx_pool.push(roped[i]) }
+    }
+    if need_scores {
+        let iq_raw: Vec<f32> = pre_qraw
+        if iq_raw.len() != nidx * idx_dim {
+            iq_raw = Vec.filled<f32>(nidx * idx_dim, 0.0)
+            lin(m, "blk.${il}.indexer.q_proj.weight", cur, mut iq_raw)
+        }
+        let qnorm_w: [f32] = m.stat.idx_q_norm[ioff .. ioff + idx_dim]
+        let iq = Vec.filled<f32>(nidx * idx_dim, 0.0)
+        for h in 0..nidx {
+            let off: u64 = h * idx_dim
+            let xh: [f32] = iq_raw[off..off + idx_dim]
+            rmsnorm_row(xh, qnorm_w, eps, mut tmp128)
+            rope_apply(tmp128, nrot, cos_v, sin_v, mut roped)
+            for i in 0..idx_dim { iq[off + i] = roped[i] }
+        }
+        let idx_scale: f32 = 1.0 / idx_dim.to_f32().sqrt()
+        for b in 0..n_pool {
+            let poff: u64 = (b * n_attn + ar) * idx_dim
+            let kb: [f32] = st.idx_pool[poff .. poff + idx_dim]
+            let sc: f32 = 0.0
+            for h in 0..nidx {
+                let qoff: u64 = h * idx_dim
+                let qh: [f32] = iq[qoff .. qoff + idx_dim]
+                let d: f32 = dot_f32_simd(qh, kb)
+                if d > 0.0 { sc += d }
+            }
+            scores[b] = sc * idx_scale
+        }
+    }
+    let allowed = Vec.filled<u8>(n_kv.to_u64(), 0)
+    let usedp = Vec.filled<u8>(sc_len, 0)
+    qsa_mask_from_scores(scores, n_pool.to_u32(), cfg.indexer_top_k, cfg.indexer_kpool, n_kv, mut allowed, mut usedp)
+    let hoff2: u64 = il.to_u64() * hdim
+    let qn_w: [f32] = m.stat.attn_q_norm[hoff2 .. hoff2 + hdim]
+    let kn_w: [f32] = m.stat.attn_k_norm[hoff2 .. hoff2 + hdim]
+    let fout = Vec.filled<f32>(ne, 0.0)
+    if gpu_attn_fused(m, cfg, cur, mut st, il, pos, ar, n_attn, allowed, qn_w, kn_w, cos_v, sin_v, mut fout, dev) {
+        return (fout, dev)
+    }
+    let qfull = Vec.filled<f32>(nhead * hdim * 2, 0.0)
+    lin(m, "blk.${il}.attn_q.weight", cur, mut qfull)
+    let q_all = Vec.filled<f32>(nhead * hdim, 0.0)
+    let gate_all = Vec.filled<f32>(nhead * hdim, 0.0)
+    let qtmp = Vec.filled<f32>(hdim, 0.0)
+    let qroped = Vec.filled<f32>(hdim, 0.0)
+    for h in 0..nhead {
+        let src: u64 = h * hdim * 2
+        let qh: [f32] = qfull[src..src + hdim]
+        rmsnorm_row(qh, qn_w, eps, mut qtmp)
+        rope_apply(qtmp, nrot, cos_v, sin_v, mut qroped)
+        for i in 0..hdim {
+            q_all[h * hdim + i] = qroped[i]
+            gate_all[h * hdim + i] = qfull[src + hdim + i]
+        }
+    }
+    let kraw2 = Vec.filled<f32>(nkvh * hdim, 0.0)
+    lin(m, "blk.${il}.attn_k.weight", cur, mut kraw2)
+    let v_all = Vec.filled<f32>(nkvh * hdim, 0.0)
+    lin(m, "blk.${il}.attn_v.weight", cur, mut v_all)
+    let k_all = Vec.filled<f32>(nkvh * hdim, 0.0)
+    for h in 0..nkvh {
+        let off: u64 = h * hdim
+        let kh: [f32] = kraw2[off..off + hdim]
+        rmsnorm_row(kh, kn_w, eps, mut qtmp)
+        rope_apply(qtmp, nrot, cos_v, sin_v, mut qroped)
+        for i in 0..hdim { k_all[off + i] = qroped[i] }
+    }
+    for i in 0..nkvh * hdim { st.kv.push(k_all[i]) }
+    for i in 0..nkvh * hdim { st.kv.push(v_all[i]) }
+    let attn_out = Vec.filled<f32>(nhead * hdim, 0.0)
+    let ascore = Vec.filled<f32>(n_kv.to_u64(), 0.0)
+    let kvlay: u64 = 2 * nkvh * hdim
+    let kv_stride: u64 = n_attn * kvlay
+    let kbase: u64 = ar * kvlay
+    let vbase: u64 = kbase + nkvh * hdim
+    let kq_scale: f32 = 1.0 / hdim.to_f32().sqrt()
+    let attn_gpu_ok: bool = false
+    if m.gpu.on {
+        let attn_slot: u32 = if il == 40u32 { 10u32 } else { ar.to_u32() }
+        if gpu_attn_batch(attn_slot, q_all, st.kv, pos, 1u32, allowed, n_kv, cfg.n_head, cfg.n_head_kv, cfg.n_embd_head_k, kq_scale, kv_stride, kbase, vbase, mut attn_out, st.pos == 0u64) {
+            attn_gpu_ok = true
+        }
+    }
+    if !attn_gpu_ok {
+        attention_token(q_all, st.kv, n_kv, allowed, cfg.n_head, cfg.n_head_kv, cfg.n_embd_head_k, kq_scale, kv_stride, kbase, vbase, mut attn_out, mut ascore)
+    }
+    for i in 0..nhead * hdim {
+        attn_out[i] = attn_out[i] * sigmoid(gate_all[i])
+    }
+    let out = Vec.filled<f32>(ne, 0.0)
+    lin(m, "blk.${il}.attn_output.weight", attn_out, mut out)
+    (out, false)
+}
+
+priv fn ple_apply(m: Model4, cfg: HParams, res: [f32], tok: u32, prev1: i64, prev2: i64, mut st: State) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let nh: u64 = cfg.ple_n_heads.to_u64()
+    let phd: u64 = cfg.ple_head_dim.to_u64()
+    let il: u32 = cfg.ple_layer
+    let rows = Vec.filled<u64>(nh, 0)
+    let mults: [u64; 3] = [cfg.mult0, cfg.mult1, cfg.mult2]
+    ple_row_indices(tok, prev1, prev2, cfg.ple_eos_token_id, mults, cfg.head_offsets, cfg.head_vocabs, cfg.ple_heads_per_ngram, cfg.ple_ngram_size, mut rows)
+    let emb = Vec.filled<f32>(nh * phd, 0.0)
+    let t: TensorRef = tget(m.store, "per_layer_token_embd.weight")
+    let tb: [u8] = tensor_bytes(m.store, t)
+    let rb: u64 = row_bytes(t)
+    for h in 0..nh {
+        let off: u64 = rows[h] * rb
+        let eh = emb.slice_mut(h * phd, (h + 1) * phd)
+        let _ = dequant_row(t.kind, tb[off..off + rb], mut eh)
+    }
+    let key = Vec.filled<f32>(hcd, 0.0)
+    lin(m, "blk.${il}.ple_key.weight", emb, mut key)
+    let value = Vec.filled<f32>(ne, 0.0)
+    lin(m, "blk.${il}.ple_value.weight", emb, mut value)
+    let goff: u64 = il.to_u64() * hcd
+    let gk: [f32] = m.stat.ple_norm_key[goff .. goff + hcd]
+    let gq: [f32] = m.stat.ple_norm_query[goff .. goff + hcd]
+    let gc: [f32] = m.stat.ple_norm_conv[goff .. goff + hcd]
+    let kn = Vec.filled<f32>(hcd, 0.0)
+    group_norm_gamma(key, gk, ne, hcu, eps, mut kn)
+    let qn = Vec.filled<f32>(hcd, 0.0)
+    group_norm_gamma(res, gq, ne, hcu, eps, mut qn)
+    let gate = Vec.filled<f32>(hcu, 0.0)
+    let inv_sqrt: f32 = 1.0 / ne.to_f32().sqrt()
+    for s in 0..hcu {
+        let d: f32 = 0.0
+        for e in 0..ne { d += kn[s * ne + e] * qn[s * ne + e] }
+        let sv: f32 = d * inv_sqrt
+        let av: f32 = sv.abs()
+        if av < 1e-6 { av = 1e-6 }
+        let sgn: f32 = if sv > 0.0 { 1.0 } else if sv < 0.0 { -1.0 } else { 0.0 }
+        gate[s] = sigmoid(sgn * av.sqrt())
+    }
+    let gated = Vec.filled<f32>(hcd, 0.0)
+    for s in 0..hcu {
+        for e in 0..ne { gated[s * ne + e] = value[e] * gate[s] }
+    }
+    let normed = Vec.filled<f32>(hcd, 0.0)
+    group_norm_gamma(gated, gc, ne, hcu, eps, mut normed)
+    let kk: u64 = cfg.ple_conv_kernel.to_u64()
+    let dil: u64 = cfg.ple_ngram_size.to_u64()
+    let hrows: u64 = (kk - 1) * dil
+    let cwoff: u64 = il.to_u64() * kk * hcd
+    let cw: [f32] = m.stat.ple_conv[cwoff .. cwoff + kk * hcd]
+    let psz: u64 = cfg.n_ple_hist().to_u64()
+    let hist = st.ple_conv.slice_mut(0, psz)
+    let zout = Vec.filled<f32>(hcd, 0.0)
+    for c in 0..hcd {
+        let acc: f32 = 0.0
+        for k in 0..kk {
+            let xv: f32 = if k + 1 < kk { hist[k * dil * hcd + c] } else { normed[c] }
+            acc += cw[c * kk + k] * xv
+        }
+        zout[c] = silu(acc)
+    }
+    for i in 0..(hrows - 1) * hcd { hist[i] = hist[i + hcd] }
+    for c in 0..hcd { hist[(hrows - 1) * hcd + c] = normed[c] }
+    let out = Vec.filled<f32>(hcd, 0.0)
+    for i in 0..hcd { out[i] = res[i] + gated[i] + zout[i] }
+    out
+}
+
+pub fn forward_token(m: Model4, mut st: State, tok: u32) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let no_logits: Vec<f32> = Vec.new()
+    forward_token_reuse(m, mut st, tok, move no_logits)
+}
+
+pub fn forward_token_reuse(m: Model4, mut st: State, tok: u32, move pre_logits: Vec<f32>) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let cfg: HParams = m.cfg
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let pos: u32 = st.pos.to_u32()
+    let e = Vec.filled<f32>(ne, 0.0)
+    lding(m.store, "token_embd.weight", tok.to_u64(), mut e)
+    let res = Vec.filled<f32>(hcd, 0.0)
+    for s in 0..hcu {
+        for i in 0..ne { res[s * ne + i] = e[i] }
+    }
+    let need_q: bool = ((pos + 1u32) / 4u32).to_u64() > (cfg.indexer_top_k / cfg.indexer_kpool).to_u64()
+    let dev_path: bool = m.gpu.on && m.gpu.full && gpu_hc_dev_ok()
+    if dev_path {
+        let ld0: bool = gpu_hc_res_load(res.view_of())
+        if !ld0 { dev_path = false }
+    }
+    if dev_path {
+        for il in 0..cfg.n_layer {
+            if cfg.is_ple(il) {
+                let st_ok: bool = gpu_hc_res_store(mut res)
+                assert st_ok
+                res = ple_apply(m, cfg, res, tok, st.prev_tok[0], st.prev_tok[1], mut st)
+                let ld_ok: bool = gpu_hc_res_load(res.view_of())
+                assert ld_ok
+            }
+            if cfg.is_recr(il) {
+                let (mixed, inject) = hc_mix_layer_recr_dev(m, cfg, mut res, il)
+                if gdn_layer_tail_dev(m, cfg, mixed, mut st, il) {
+                    let no_src: Vec<f32> = Vec.new()
+                    let ok: bool = hc_combine_dev(mut res, inject, ne, hcu, 1, no_src)
+                    assert ok
+                } else {
+                    let st_ok: bool = gpu_hc_res_store(mut res)
+                    assert st_ok
+                    let cur = gdn_layer(m, cfg, mixed, mut st, il)
+                    hc_combine(mut res, cur, inject, ne, hcu)
+                    let ld_ok: bool = gpu_hc_res_load(res.view_of())
+                    assert ld_ok
+                }
+            } else {
+                let (mixed, inject, kraw, qraw) = hc_mix_layer_attn(m, cfg, mut res, il, need_q, true)
+                let (cur, used_dev) = attn_layer_r(m, cfg, mixed, mut st, il, pos, cfg.attn_index(il).to_u64(), cfg.n_attn_layers().to_u64(), move kraw, move qraw, true)
+                if used_dev {
+                    let no_src: Vec<f32> = Vec.new()
+                    let ok: bool = hc_combine_dev(mut res, inject, ne, hcu, 2, no_src)
+                    assert ok
+                } else {
+                    let st_ok: bool = gpu_hc_res_store(mut res)
+                    assert st_ok
+                    hc_combine(mut res, cur, inject, ne, hcu)
+                    let ld_ok: bool = gpu_hc_res_load(res.view_of())
+                    assert ld_ok
+                }
+            }
+            let (mixed2, inject2, rlogits) = hc_mix_layer_ffn(m, cfg, mut res, il, true)
+            let cur2 = moe_ffn_logits(m, cfg, mixed2, il, move rlogits, mut st)
+            let ok2: bool = hc_combine_dev(mut res, inject2, ne, hcu, 0, cur2)
+            assert ok2
+        }
+        let end_ok: bool = gpu_hc_res_store(mut res)
+        assert end_ok
+    } else {
+        for il in 0..cfg.n_layer {
+            if cfg.is_ple(il) {
+                res = ple_apply(m, cfg, res, tok, st.prev_tok[0], st.prev_tok[1], mut st)
+            }
+            if cfg.is_recr(il) {
+                let (mixed, inject) = hc_mix_layer(m, cfg, res, il, false)
+                let cur = gdn_layer(m, cfg, mixed, mut st, il)
+                hc_combine(mut res, cur, inject, ne, hcu)
+            } else {
+                let (mixed, inject, kraw, qraw) = hc_mix_layer_attn(m, cfg, mut res, il, need_q, false)
+                let (cur, _) = attn_layer_r(m, cfg, mixed, mut st, il, pos, cfg.attn_index(il).to_u64(), cfg.n_attn_layers().to_u64(), move kraw, move qraw, false)
+                hc_combine(mut res, cur, inject, ne, hcu)
+            }
+            let (mixed2, inject2, rlogits) = hc_mix_layer_ffn(m, cfg, mut res, il, false)
+            let cur2 = moe_ffn_logits(m, cfg, mixed2, il, move rlogits, mut st)
+            hc_combine(mut res, cur2, inject2, ne, hcu)
+        }
+    }
+    for i in 0..hcd { st.h_last[i] = res[i] }
+    let mixed3: Vec<f32> = hc_head_mix(m, cfg, res, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight")
+    let logits: Vec<f32> = if pre_logits.len() == cfg.n_vocab.to_u64() { pre_logits } else { Vec.filled<f32>(cfg.n_vocab.to_u64(), 0.0) }
+    lin(m, "output.weight", mixed3, mut logits)
+    st.prev_tok[1] = st.prev_tok[0]
+    st.prev_tok[0] = tok.to_u64().to_i64()
+    st.pos = st.pos + 1u64
+    logits
+}
+
+pub fn forward(m: Model4, mut st: State, tokens: [u32]) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let n: u64 = tokens.len()
+    if n == 0 {
+        return Vec.filled<f32>(m.cfg.n_vocab.to_u64(), 0.0)
+    }
+    let logits = Vec.filled<f32>(m.cfg.n_vocab.to_u64(), 0.0)
+    for i in 0..n {
+        logits = forward_token(m, mut st, tokens[i])
+    }
+    logits
+}
+
+priv struct GpuCand {
+    name: str,
+    t: TensorRef,
+}
+
+pub fn gpu_enable(mut m: Model4, budget_bytes: u64) -> u64 needs { Qk } {
+    if budget_bytes == 0u64 { return 0u64 }
+    if !gpu_init() { return 0u64 }
+    gpu_state_reset()
+    let names: Vec<str> = Vec.new()
+    names.push("output.weight")
+    names.push("output_hc_down.weight")
+    names.push("output_hc_up.weight")
+    for il in 0..m.cfg.n_layer {
+        let b: str = "blk.${il}."
+        if m.cfg.is_recr(il) {
+            names.push("${b}attn_qkv_gate.weight")
+            names.push("${b}ssm_out.weight")
+        } else {
+            names.push("${b}attn_q.weight")
+            names.push("${b}attn_output.weight")
+            names.push("${b}attn_k.weight")
+            names.push("${b}attn_v.weight")
+            names.push("${b}indexer.q_proj.weight")
+            names.push("${b}indexer.k_proj.weight")
+        }
+        names.push("${b}hc_attn_up.weight")
+        names.push("${b}hc_attn_down_inject.weight")
+        names.push("${b}hc_ffn_up.weight")
+        names.push("${b}hc_ffn_down_inject.weight")
+        names.push("${b}ffn_gate_inp.weight")
+        names.push("${b}ffn_gate_shexp.weight")
+        names.push("${b}ffn_up_shexp.weight")
+        names.push("${b}ffn_down_shexp.weight")
+        if m.cfg.is_ple(il) {
+            names.push("${b}ple_key.weight")
+            names.push("${b}ple_value.weight")
+        }
+    }
+    let b40: str = "blk.40."
+    names.push("${b40}nextn.eh_proj.weight")
+    names.push("${b40}attn_q.weight")
+    names.push("${b40}attn_output.weight")
+    names.push("${b40}attn_k.weight")
+    names.push("${b40}attn_v.weight")
+    names.push("${b40}indexer.q_proj.weight")
+    names.push("${b40}indexer.k_proj.weight")
+    names.push("${b40}hc_attn_up.weight")
+    names.push("${b40}hc_attn_down_inject.weight")
+    names.push("${b40}hc_ffn_up.weight")
+    names.push("${b40}hc_ffn_down_inject.weight")
+    names.push("${b40}nextn.hc_head_down.weight")
+    names.push("${b40}nextn.hc_head_up.weight")
+    names.push("${b40}ffn_gate_inp.weight")
+    names.push("${b40}ffn_gate_shexp.weight")
+    names.push("${b40}ffn_up_shexp.weight")
+    names.push("${b40}ffn_down_shexp.weight")
+    let cands: Vec<GpuCand> = Vec.new()
+    for nm in names {
+        if m.gpu.ptrs.contains_str(nm) { continue }
+        if find(m.store, nm) is .Some(t) {
+            if t.ne2 != 1u64 || t.ne3 != 1u64 { continue }
+            cands.push(GpuCand { name: nm.clone(), t: t })
+        }
+    }
+    cands.sort_by { a, b =>
+        if a.t.size > b.t.size { Ordering.Less }
+        else if a.t.size < b.t.size { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    let n_up: u64 = 0u64
+    for c in cands {
+        if m.gpu.ptrs.contains_str(c.name) { continue }
+        if m.gpu.used + c.t.size > budget_bytes { continue }
+        let h: u64 = gpu_alloc(c.t.size)
+        if h == 0u64 { continue }
+        let tb: [u8] = tensor_bytes(m.store, c.t)
+        if !gpu_upload(h, tb) {
+            gpu_free(h)
+            continue
+        }
+        m.gpu.ptrs.insert(c.name.clone(), h)
+        m.gpu.used = m.gpu.used + c.t.size
+        n_up += 1u64
+    }
+    for il in 0..m.cfg.n_layer {
+        if !m.cfg.is_recr(il) { continue }
+        let bn: str = "blk.${il}.ssm_beta_alpha.weight"
+        if m.gpu.ptrs.contains_str(bn) { continue }
+        if find(m.store, bn) is .Some(t) {
+            if kind_ty(t.kind) == 8i32 && t.ne2 == 1u64 && t.ne3 == 1u64 {
+                let h: u64 = gpu_alloc(t.size)
+                if h != 0u64 {
+                    let tb: [u8] = tensor_bytes(m.store, t)
+                    if gpu_upload(h, tb) {
+                        m.gpu.ptrs.insert(bn.clone(), h)
+                    } else {
+                        gpu_free(h)
+                    }
+                }
+            }
+        }
+    }
+    for il in 0..m.cfg.n_layer {
+        let eg: str = "blk.${il}.ffn_gate_exps.weight"
+        let eu: str = "blk.${il}.ffn_up_exps.weight"
+        let ed: str = "blk.${il}.ffn_down_exps.weight"
+        if m.gpu.ptrs.contains_str(eg) || m.gpu.ptrs.contains_str(eu) || m.gpu.ptrs.contains_str(ed) { continue }
+        let og: Option<TensorRef> = find(m.store, eg)
+        let ou: Option<TensorRef> = find(m.store, eu)
+        let od: Option<TensorRef> = find(m.store, ed)
+        if og is .Some(tg) {
+            if ou is .Some(tu) {
+                if od is .Some(td) {
+                    let sz: u64 = tg.size + tu.size + td.size
+                    if m.gpu.used + sz <= budget_bytes {
+                        let hg: u64 = gpu_alloc(tg.size)
+                        let ok: bool = hg != 0u64
+                        let hu: u64 = if ok { gpu_alloc(tu.size) } else { 0u64 }
+                        if ok && hu == 0u64 { gpu_free(hg); ok = false }
+                        let hd: u64 = if ok { gpu_alloc(td.size) } else { 0u64 }
+                        if ok && hd == 0u64 { gpu_free(hg); gpu_free(hu); ok = false }
+                        if ok {
+                            let bg: [u8] = tensor_bytes(m.store, tg)
+                            let bu: [u8] = tensor_bytes(m.store, tu)
+                            let bd: [u8] = tensor_bytes(m.store, td)
+                            if !gpu_upload(hg, bg) { ok = false }
+                            if ok && !gpu_upload(hu, bu) { ok = false }
+                            if ok && !gpu_upload(hd, bd) { ok = false }
+                            if ok {
+                                m.gpu.ptrs.insert(eg.clone(), hg)
+                                m.gpu.ptrs.insert(eu.clone(), hu)
+                                m.gpu.ptrs.insert(ed.clone(), hd)
+                                m.gpu.used = m.gpu.used + sz
+                                n_up += 1u64
+                            } else {
+                                gpu_free(hg)
+                                gpu_free(hu)
+                                gpu_free(hd)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let full: bool = true
+    if !m.gpu.ptrs.contains_str("output.weight") { full = false }
+    if !m.gpu.ptrs.contains_str("output_hc_down.weight") { full = false }
+    if !m.gpu.ptrs.contains_str("output_hc_up.weight") { full = false }
+    for il in 0..m.cfg.n_layer {
+        if !full { continue }
+        let b: str = "blk.${il}."
+        let req: [str; 8] = ["hc_attn_up.weight", "hc_attn_down_inject.weight", "hc_ffn_up.weight", "hc_ffn_down_inject.weight", "ffn_gate_inp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"]
+        for rn in req {
+            if !m.gpu.ptrs.contains_str("${b}${rn}") { full = false }
+        }
+        if m.cfg.is_recr(il) {
+            if !m.gpu.ptrs.contains_str("${b}attn_qkv_gate.weight") { full = false }
+            if !m.gpu.ptrs.contains_str("${b}ssm_out.weight") { full = false }
+        } else {
+            let an: [str; 6] = ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "indexer.k_proj.weight", "indexer.q_proj.weight"]
+            for anm in an {
+                if !m.gpu.ptrs.contains_str("${b}${anm}") { full = false }
+            }
+        }
+        if m.cfg.is_ple(il) {
+            if !m.gpu.ptrs.contains_str("${b}ple_key.weight") { full = false }
+            if !m.gpu.ptrs.contains_str("${b}ple_value.weight") { full = false }
+        }
+    }
+    if n_up > 0u64 { m.gpu.on = true }
+    m.gpu.full = full && m.gpu.on
+    m.gpu.used
+}
+
+priv fn lin_batch(m: Model4, name: str, x: [f32], nt: u64, mut out: [f32]) needs { Qk, std.tasks.Tasks } {
+    let t: TensorRef = tget(m.store, name)
+    if m.gpu.on {
+        if m.gpu.ptrs.lookup(name) is .Some(hp) {
+            if nt > 1u64 {
+                if gpu_gemv_q8_batch(t.kind, hp, t.ne0, t.ne1, x, nt, mut out) {
+                    return
+                }
+            } else {
+                if gpu_gemv_batch(t.kind, hp, t.ne0, t.ne1, x, nt, mut out) {
+                    return
+                }
+            }
+        }
+    }
+    let kin: u64 = t.ne0
+    let n: u64 = t.ne1
+    let tb: [u8] = tensor_bytes(m.store, t)
+    let rb: u64 = row_bytes(t)
+    let buf = Vec.filled<f32>(kin, 0.0)
+    let xb = Vec.filled<f32>(kin, 0.0)
+    let ob = Vec.filled<f32>(n, 0.0)
+    for b in 0..nt {
+        let xoff: u64 = b * kin
+        for i in 0..kin { xb[i] = x[xoff + i] }
+        matvec_quant(t.kind, tb, rb, 0, n, xb, mut ob, mut buf)
+        let ooff: u64 = b * n
+        for i in 0..n { out[ooff + i] = ob[i] }
+    }
+}
+
+priv fn hc_norm_par(res: [f32], gamma: [f32], mut xn: [f32], ne: u64, hcu: u64, eps: f32, hcd: u64, nt: u64) needs { std.tasks.Tasks } {
+    let _ = (hcu, nt)
+    std.tasks.par_for_chunks_mut(mut xn, ne, |idx, mut xchunk| {
+        let base: u64 = idx * ne
+        let gbase: u64 = base % hcd
+        let ss: f32 = 0.0
+        for e in 0..ne {
+            ss += res[base + e] * res[base + e]
+        }
+        let rr: f32 = 1.0 / (ss / ne.to_f32() + eps).sqrt()
+        for e in 0..ne {
+            xchunk[e] = res[base + e] * rr * gamma[gbase + e]
+        }
+    })
+}
+
+priv fn hc_mix_par(xn: [f32], gate: [f32], mut mixed: [f32], ne: u64, hcu: u64, hcd: u64, nt: u64, inv_hc: f32) needs { std.tasks.Tasks } {
+    let _ = (nt, hcd)
+    let chunk: u64 = 128
+    std.tasks.par_for_chunks_mut(mut mixed, chunk, |ci, mut mchunk| {
+        let start: u64 = ci * chunk
+        let t: u64 = start / ne
+        let e0: u64 = start % ne
+        let xb0: u64 = t * hcd
+        for i in 0..mchunk.len() {
+            let e: u64 = e0 + i
+            let acc: f32 = 0.0
+            for s in 0..hcu {
+                let idx: u64 = s * ne + e
+                acc += xn[xb0 + idx] * sigmoid(gate[xb0 + idx])
+            }
+            mchunk[i] = acc * inv_hc
+        }
+    })
+}
+
+priv fn hc_combine_par(mut res: [f32], block_out: [f32], inject: [f32], nt: u64, ne: u64, hcu: u64) needs { std.tasks.Tasks } {
+    let _ = (hcu, nt)
+    std.tasks.par_for_chunks_mut(mut res, ne, |idx, mut rchunk| {
+        let t: u64 = idx / hcu
+        let bb: u64 = t * ne
+        let w: f32 = 2.0 * sigmoid(inject[idx])
+        for e in 0..ne {
+            rchunk[e] += block_out[bb + e] * w
+        }
+    })
+}
+
+priv fn hc_mix_batch(m: Model4, cfg: HParams, res: [f32], nt: u64, il: u32, ffn: bool) -> (Vec<f32>, Vec<f32>) needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let goff: u64 = il.to_u64() * hcd
+    let gamma: [f32] = if ffn { m.stat.hc_ffn_norm[goff .. goff + hcd] } else { m.stat.hc_attn_norm[goff .. goff + hcd] }
+    let dname: str = if ffn { "blk.${il}.hc_ffn_down_inject.weight" } else { "blk.${il}.hc_attn_down_inject.weight" }
+    let uname: str = if ffn { "blk.${il}.hc_ffn_up.weight" } else { "blk.${il}.hc_attn_up.weight" }
+    let inv_hc: f32 = 1.0 / hcu.to_f32()
+    if m.gpu.on {
+        if m.gpu.ptrs.lookup(dname) is .Some(hd) {
+            if m.gpu.ptrs.lookup(uname) is .Some(hu) {
+                let td: TensorRef = tget(m.store, dname)
+                let tu: TensorRef = tget(m.store, uname)
+                let gid: u32 = if ffn { il * 2u32 + 1u32 } else { il * 2u32 }
+                let mixed = Vec.filled<f32>(nt * ne, 0.0)
+                let inject = Vec.filled<f32>(nt * hcu, 0.0)
+                if gpu_hc_mix_batch(kind_ty(td.kind), hd, td.ne0, td.ne1, kind_ty(tu.kind), hu, tu.ne0, tu.ne1, gamma, res, gid, ne, hcu, eps, inv_hc, mut mixed, mut inject, nt, true) {
+                    return (mixed, inject)
+                }
+            }
+        }
+    }
+    let xn = Vec.filled<f32>(nt * hcd, 0.0)
+    hc_norm_par(res, gamma, mut xn, ne, hcu, eps, hcd, nt)
+    let td: TensorRef = tget(m.store, dname)
+    let nd: u64 = td.ne1
+    let r_all = Vec.filled<f32>(nt * nd, 0.0)
+    lin_batch(m, dname, xn, nt, mut r_all)
+    let n_lo: u64 = nd - hcu
+    let lo = Vec.filled<f32>(nt * n_lo, 0.0)
+    let inject = Vec.filled<f32>(nt * hcu, 0.0)
+    std.tasks.par_for_chunks_mut(mut lo, 64u64, |ci, mut lchunk| {
+        let start: u64 = ci * 64u64
+        let t: u64 = start / n_lo
+        let i0: u64 = start % n_lo
+        let ro: u64 = t * nd
+        for i in 0..lchunk.len() {
+            lchunk[i] = silu(r_all[ro + i0 + i] * inv_hc)
+        }
+    })
+    for t in 0..nt {
+        let ro: u64 = t * nd
+        let ib: u64 = t * hcu
+        for s in 0..hcu {
+            inject[ib + s] = r_all[ro + n_lo + s] * inv_hc
+        }
+    }
+    let gate = Vec.filled<f32>(nt * hcd, 0.0)
+    lin_batch(m, uname, lo, nt, mut gate)
+    let mixed = Vec.filled<f32>(nt * ne, 0.0)
+    hc_mix_par(xn, gate, mut mixed, ne, hcu, hcd, nt, inv_hc)
+    (mixed, inject)
+}
+
+priv fn hc_combine_batch(mut res: [f32], block_out: [f32], inject: [f32], nt: u64, ne: u64, hcu: u64) needs { std.tasks.Tasks } {
+    hc_combine_par(mut res, block_out, inject, nt, ne, hcu)
+}
+
+priv fn moe_group_cpu(kind: u32, w_tb: [u8], row0: u64, rb: u64, n_rows: u64, acts: ActMul, ids: [u64], nv: u64, mut out_b: [f32]) needs { std.tasks.Tasks } {
+    let tmp = Vec.filled<f32>(n_rows * nv, 0.0)
+    let nthreads: u64 = std.tasks.Tasks.width()
+    let big: bool = nthreads > 1u64 && n_rows >= 64u64 && n_rows * rb >= 131072u64
+    if big {
+        let cr: u64 = row_chunk(n_rows, nthreads)
+        let ce: u64 = cr * nv
+        std.tasks.par_for_chunks_mut(mut tmp, ce, |ci, mut yc| {
+            let base: u64 = ci * cr
+            let rows: u64 = yc.len() / nv
+            let wc: [u8] = w_tb[(row0 + base) * rb .. (row0 + base + rows) * rb]
+            let _ = matvec_mul_rows(kind, wc, rows, acts, ids, nv, mut yc)
+        })
+    } else {
+        let wc: [u8] = w_tb[row0 * rb .. (row0 + n_rows) * rb]
+        let _ = matvec_mul_rows(kind, wc, n_rows, acts, ids, nv, mut tmp)
+    }
+    for r in 0..n_rows {
+        let ro: u64 = r * nv
+        for s in 0..nv {
+            out_b[s * n_rows + r] = tmp[ro + s]
+        }
+    }
+}
+
+priv fn moe_group_matvec(m: Model4, name: str, t: TensorRef, row0: u64, n_rows: u64, kind: Kind, tb: [u8], rb: u64, use_gpu: bool, xraw: [f32], acts: ActMul, ids: [u64], nv: u64) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let out = Vec.filled<f32>(nv * n_rows, 0.0)
+    if use_gpu {
+        if m.gpu.ptrs.lookup(name) is .Some(hp) {
+            if gpu_gemv_q8_batch(kind, hp + row0 * rb, t.ne0, n_rows, xraw, nv, mut out) {
+                return out
+            }
+        }
+    }
+    let kid: u32 = match kind {
+        .Q4_K => 12u32
+        .IQ4_XS => 23u32
+        _ => 0u32
+    }
+    if kid != 0u32 {
+        moe_group_cpu(kid, tb, row0, rb, n_rows, acts, ids, nv, mut out)
+    }
+    out
+}
+
+priv fn moe_ffn_batch(m: Model4, cfg: HParams, cur: [f32], nt: u64, il: u32) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let n_exp: u64 = cfg.n_expert.to_u64()
+    let n_used: u64 = cfg.n_expert_used.to_u64()
+    let n_ff: u64 = cfg.n_ff_exp.to_u64()
+    let logits = Vec.filled<f32>(nt * n_exp, 0.0)
+    lin_batch(m, "blk.${il}.ffn_gate_inp.weight", cur, nt, mut logits)
+    let gate_s = Vec.filled<f32>(nt * n_ff, 0.0)
+    lin_batch(m, "blk.${il}.ffn_gate_shexp.weight", cur, nt, mut gate_s)
+    let up_s = Vec.filled<f32>(nt * n_ff, 0.0)
+    lin_batch(m, "blk.${il}.ffn_up_shexp.weight", cur, nt, mut up_s)
+    let act_s = Vec.filled<f32>(nt * n_ff, 0.0)
+    for t in 0..nt {
+        let b0: u64 = t * n_ff
+        for i in 0..n_ff {
+            act_s[b0 + i] = silu(gate_s[b0 + i]) * up_s[b0 + i]
+        }
+    }
+    let down_s = Vec.filled<f32>(nt * ne, 0.0)
+    lin_batch(m, "blk.${il}.ffn_down_shexp.weight", act_s, nt, mut down_s)
+    let soff: u64 = il.to_u64() * ne
+    let sgv: [f32] = m.stat.gate_inp_shexp[soff .. soff + ne]
+    let out = Vec.filled<f32>(nt * ne, 0.0)
+    let probs = Vec.filled<f32>(n_exp, 0.0)
+    let used = Vec.filled<u8>(n_exp, 0)
+    let sel = Vec.filled<u32>(n_used, 0)
+    let ws = Vec.filled<f32>(n_used, 0.0)
+    let gate = Vec.filled<f32>(n_ff, 0.0)
+    let up = Vec.filled<f32>(n_ff, 0.0)
+    let act = Vec.filled<f32>(n_ff, 0.0)
+    let down = Vec.filled<f32>(ne, 0.0)
+    let gname: str = "blk.${il}.ffn_gate_exps.weight"
+    let uname: str = "blk.${il}.ffn_up_exps.weight"
+    let dname: str = "blk.${il}.ffn_down_exps.weight"
+    let tg: TensorRef = tget(m.store, gname)
+    let tu: TensorRef = tget(m.store, uname)
+    let td: TensorRef = tget(m.store, dname)
+    let gk: Kind = tg.kind
+    let uk: Kind = tu.kind
+    let dk: Kind = td.kind
+    let grouped_ok: bool = gk == Kind.IQ4_XS && uk == Kind.IQ4_XS && dk == Kind.Q4_K
+    if !grouped_ok {
+        for t in 0..nt {
+            let lb: u64 = t * n_exp
+            for i in 0..n_exp { probs[i] = logits[lb + i] }
+            softmax(mut probs)
+            topk_select(probs, cfg.n_expert_used, mut sel, mut used)
+            let wsum: f32 = 0.0
+            for j in 0..n_used {
+                let wv: f32 = probs[sel[j].to_u64()]
+                ws[j] = wv
+                wsum += wv
+            }
+            if wsum < MOE_MIN_WSUM { wsum = MOE_MIN_WSUM }
+            let cb: u64 = t * ne
+            let ob = out.slice_mut(cb, cb + ne)
+            for i in 0..ne { ob[i] = 0.0 }
+            let cur_t: [f32] = cur[cb .. cb + ne]
+            for j in 0..n_used {
+                let e: u64 = sel[j].to_u64()
+                lin_off(m, gname, e * n_ff, n_ff, cur_t, mut gate)
+                lin_off(m, uname, e * n_ff, n_ff, cur_t, mut up)
+                for i in 0..n_ff { act[i] = silu(gate[i]) * up[i] }
+                lin_off(m, dname, e * ne, ne, act, mut down)
+                let wj: f32 = ws[j] / wsum
+                for i in 0..ne { ob[i] += down[i] * wj }
+            }
+            let sd: f32 = 0.0
+            for i in 0..ne { sd += sgv[i] * cur_t[i] }
+            let sg: f32 = sigmoid(sd)
+            for i in 0..ne { ob[i] += down_s[cb + i] * sg }
+        }
+        return out
+    }
+    let nsel: u64 = nt * n_used
+    let sel_all = Vec.filled<u32>(nsel, 0)
+    let w_all = Vec.filled<f32>(nsel, 0.0)
+    let counts = Vec.filled<u64>(n_exp, 0)
+    for t in 0..nt {
+        let lb: u64 = t * n_exp
+        for i in 0..n_exp { probs[i] = logits[lb + i] }
+        softmax(mut probs)
+        topk_select(probs, cfg.n_expert_used, mut sel, mut used)
+        let wsum: f32 = 0.0
+        for j in 0..n_used {
+            let wv: f32 = probs[sel[j].to_u64()]
+            ws[j] = wv
+            wsum += wv
+        }
+        if wsum < MOE_MIN_WSUM { wsum = MOE_MIN_WSUM }
+        let sb0: u64 = t * n_used
+        for j in 0..n_used {
+            let e: u64 = sel[j].to_u64()
+            let idx: u64 = sb0 + j
+            sel_all[idx] = sel[j]
+            w_all[idx] = ws[j] / wsum
+            counts[e] = counts[e] + 1u64
+        }
+    }
+    let offs = Vec.filled<u64>(n_exp + 1u64, 0)
+    let acc: u64 = 0
+    for e in 0..n_exp {
+        offs[e] = acc
+        acc += counts[e]
+    }
+    offs[n_exp] = acc
+    let curpos = Vec.filled<u64>(n_exp, 0)
+    let gtok = Vec.filled<u64>(nsel, 0)
+    let gslot = Vec.filled<u64>(nsel, 0)
+    let gw = Vec.filled<f32>(nsel, 0.0)
+    for t in 0..nt {
+        let sb0: u64 = t * n_used
+        for j in 0..n_used {
+            let idx: u64 = sb0 + j
+            let e: u64 = sel_all[idx].to_u64()
+            let pos: u64 = offs[e] + curpos[e]
+            curpos[e] = curpos[e] + 1u64
+            gtok[pos] = t
+            gslot[pos] = idx
+            gw[pos] = w_all[idx]
+        }
+    }
+    let bg: [u8] = tensor_bytes(m.store, tg)
+    let bu: [u8] = tensor_bytes(m.store, tu)
+    let bd: [u8] = tensor_bytes(m.store, td)
+    let rg: u64 = row_bytes(tg)
+    let ru: u64 = row_bytes(tu)
+    let rd: u64 = row_bytes(td)
+    let n4c: u64 = 0
+    let n8c: u64 = 0
+    for e in 0..n_exp {
+        let cnt_e: u64 = counts[e]
+        if cnt_e > 0u64 {
+            let r8: u64 = cnt_e % 8u64
+            if r8 > 0u64 && r8 <= 4u64 {
+                n4c += 1u64
+                n8c += cnt_e / 8u64
+            } else {
+                n8c += (cnt_e + 7u64) / 8u64
+            }
+        }
+    }
+    let ck4_e = Vec.filled<u64>(n4c, 0)
+    let ck4_tok = Vec.filled<u64>(n4c * 4u64, 0)
+    let ck4_w = Vec.filled<f32>(n4c * 4u64, 0.0)
+    let ck8_e = Vec.filled<u64>(n8c, 0)
+    let ck8_tok = Vec.filled<u64>(n8c * 8u64, 0)
+    let ck8_w = Vec.filled<f32>(n8c * 8u64, 0.0)
+    let inv_pos = Vec.filled<u64>(nsel, 0)
+    let c4: u64 = 0
+    let c8: u64 = 0
+    for e in 0..n_exp {
+        let cnt_e: u64 = counts[e]
+        if cnt_e > 0u64 {
+            let base_e: u64 = offs[e]
+            let n8: u64 = cnt_e / 8u64
+            let r8: u64 = cnt_e % 8u64
+            for k in 0..n8 {
+                let first: u64 = k * 8u64
+                for s in 0..8u64 {
+                    let j: u64 = base_e + first + s
+                    ck8_tok[c8 * 8u64 + s] = gtok[j]
+                    ck8_w[c8 * 8u64 + s] = gw[j]
+                    inv_pos[gslot[j]] = n4c * 4u64 + c8 * 8u64 + s
+                }
+                ck8_e[c8] = e
+                c8 += 1u64
+            }
+            if r8 > 4u64 {
+                let first: u64 = n8 * 8u64
+                for s in 0..8u64 {
+                    let real: bool = s < r8
+                    let j: u64 = base_e + first + (if real { s } else { 0u64 })
+                    ck8_tok[c8 * 8u64 + s] = gtok[j]
+                    ck8_w[c8 * 8u64 + s] = if real { gw[j] } else { 0.0 }
+                    if real { inv_pos[gslot[j]] = n4c * 4u64 + c8 * 8u64 + s }
+                }
+                ck8_e[c8] = e
+                c8 += 1u64
+            } else if r8 > 0u64 {
+                let first: u64 = n8 * 8u64
+                for s in 0..4u64 {
+                    let real: bool = s < r8
+                    let j: u64 = base_e + first + (if real { s } else { 0u64 })
+                    ck4_tok[c4 * 4u64 + s] = gtok[j]
+                    ck4_w[c4 * 4u64 + s] = if real { gw[j] } else { 0.0 }
+                    if real { inv_pos[gslot[j]] = c4 * 4u64 + s }
+                }
+                ck4_e[c4] = e
+                c4 += 1u64
+            }
+        }
+    }
+    let cur_acts: ActMul = quantize_act_mul(cur, nt)
+    let down_acts: ActMul = act_mul_new(8u64, n_ff)
+    let dids: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    let dids4: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
+    let width: u64 = std.tasks.Tasks.width()
+    let gid: u32 = moe_kind_kid(gk, ne)
+    let uid2: u32 = moe_kind_kid(uk, ne)
+    let did2: u32 = moe_kind_kid(dk, n_ff)
+    let gb: u64 = ne / QK_K
+    let db: u64 = n_ff / QK_K
+    let cpu_ok: bool = !gpu_layer_experts(m, il) && n_used >= 2u64 && width > 1u64 && gid != 0u32 && uid2 != 0u32 && did2 != 0u32 && rg == gb * moe_kind_bytes(gk) && ru == gb * moe_kind_bytes(uk) && rd == db * moe_kind_bytes(dk)
+    let n4slots: u64 = n4c * 4u64
+    let part4 = Vec.filled<f32>(if cpu_ok { n4slots * ne } else { 0u64 }, 0.0)
+    let part8 = Vec.filled<f32>(if cpu_ok { n8c * 8u64 * ne } else { 0u64 }, 0.0)
+    let part = Vec.filled<f32>(if cpu_ok { 0u64 } else { nsel * ne }, 0.0)
+    let cpu_par: bool = false
+    if cpu_ok {
+        if n4c > 0u64 {
+            let want4: u64 = width * 4u64
+            let cg4: u64 = if n4c <= want4 { 1u64 } else { (n4c + want4 - 1u64) / want4 }
+            let csz4: u64 = cg4 * 4u64 * ne
+            std.tasks.par_for_chunks_mut(mut part4, csz4, |ci, mut pchunk| {
+                let am = act_mul_new(4u64, n_ff)
+                let gy = Vec.filled<f32>(n_ff * 4u64, 0.0)
+                let uy = Vec.filled<f32>(n_ff * 4u64, 0.0)
+                let ay = Vec.filled<f32>(n_ff * 4u64, 0.0)
+                let col = Vec.filled<f32>(n_ff, 0.0)
+                let dy = Vec.filled<f32>(ne * 4u64, 0.0)
+                let cntg: u64 = pchunk.len() / (4u64 * ne)
+                for gg in 0..cntg {
+                    let chi: u64 = ci * cg4 + gg
+                    let e: u64 = ck4_e[chi]
+                    let ids: [u64] = ck4_tok[chi * 4u64 .. chi * 4u64 + 4u64]
+                    let rowg: u64 = e * n_ff
+                    let wg: [u8] = bg[rowg * rg .. rowg * rg + n_ff * rg]
+                    let wu: [u8] = bu[rowg * ru .. rowg * ru + n_ff * ru]
+                    let _ = matvec_mul_rows(gid, wg, n_ff, cur_acts, ids, 4u64, mut gy)
+                    let _ = matvec_mul_rows(uid2, wu, n_ff, cur_acts, ids, 4u64, mut uy)
+                    for r in 0..n_ff {
+                        for s in 0..4u64 {
+                            ay[r * 4u64 + s] = silu(gy[r * 4u64 + s]) * uy[r * 4u64 + s]
+                        }
+                    }
+                    for s in 0..4u64 {
+                        for r in 0..n_ff { col[r] = ay[r * 4u64 + s] }
+                        act_mul_set(col, s, mut am)
+                    }
+                    let rowd: u64 = e * ne
+                    let wd: [u8] = bd[rowd * rd .. rowd * rd + ne * rd]
+                    let _ = matvec_mul_rows(did2, wd, ne, am, dids4, 4u64, mut dy)
+                    for s in 0..4u64 {
+                        let wj: f32 = ck4_w[chi * 4u64 + s]
+                        let po: u64 = (gg * 4u64 + s) * ne
+                        for r in 0..ne { pchunk[po + r] = dy[r * 4u64 + s] * wj }
+                    }
+                }
+            })
+        }
+        if n8c > 0u64 {
+            let want8: u64 = width * 4u64
+            let cg8: u64 = if n8c <= want8 { 1u64 } else { (n8c + want8 - 1u64) / want8 }
+            let csz8: u64 = cg8 * 8u64 * ne
+            std.tasks.par_for_chunks_mut(mut part8, csz8, |ci, mut pchunk| {
+                let am = act_mul_new(8u64, n_ff)
+                let gy = Vec.filled<f32>(n_ff * 8u64, 0.0)
+                let uy = Vec.filled<f32>(n_ff * 8u64, 0.0)
+                let ay = Vec.filled<f32>(n_ff * 8u64, 0.0)
+                let col = Vec.filled<f32>(n_ff, 0.0)
+                let dy = Vec.filled<f32>(ne * 8u64, 0.0)
+                let cntg: u64 = pchunk.len() / (8u64 * ne)
+                for gg in 0..cntg {
+                    let chi: u64 = ci * cg8 + gg
+                    let e: u64 = ck8_e[chi]
+                    let ids: [u64] = ck8_tok[chi * 8u64 .. chi * 8u64 + 8u64]
+                    let rowg: u64 = e * n_ff
+                    let wg: [u8] = bg[rowg * rg .. rowg * rg + n_ff * rg]
+                    let wu: [u8] = bu[rowg * ru .. rowg * ru + n_ff * ru]
+                    let _ = matvec_mul_rows(gid, wg, n_ff, cur_acts, ids, 8u64, mut gy)
+                    let _ = matvec_mul_rows(uid2, wu, n_ff, cur_acts, ids, 8u64, mut uy)
+                    for r in 0..n_ff {
+                        for s in 0..8u64 {
+                            ay[r * 8u64 + s] = silu(gy[r * 8u64 + s]) * uy[r * 8u64 + s]
+                        }
+                    }
+                    for s in 0..8u64 {
+                        for r in 0..n_ff { col[r] = ay[r * 8u64 + s] }
+                        act_mul_set(col, s, mut am)
+                    }
+                    let rowd: u64 = e * ne
+                    let wd: [u8] = bd[rowd * rd .. rowd * rd + ne * rd]
+                    let _ = matvec_mul_rows(did2, wd, ne, am, dids, 8u64, mut dy)
+                    for s in 0..8u64 {
+                        let wj: f32 = ck8_w[chi * 8u64 + s]
+                        let po: u64 = (gg * 8u64 + s) * ne
+                        for r in 0..ne { pchunk[po + r] = dy[r * 8u64 + s] * wj }
+                    }
+                }
+            })
+        }
+        cpu_par = true
+    }
+    if !cpu_par {
+    for e in 0..n_exp {
+        let cnt: u64 = counts[e]
+        if cnt == 0u64 { continue }
+        let start: u64 = offs[e]
+        let done: u64 = 0
+        while done < cnt {
+            let rem: u64 = cnt - done
+            let nv: u64 = if rem >= 8u64 { 8u64 } else { rem }
+            let gs: u64 = start + done
+            if nv == 1u64 {
+                let t: u64 = gtok[gs]
+                let slot: u64 = gslot[gs]
+                let cb: u64 = t * ne
+                let cur_t: [f32] = cur[cb .. cb + ne]
+                let wj: f32 = gw[gs]
+                let po: u64 = slot * ne
+                let fused_ok: bool = false
+                let hg_f: u64 = m.gpu.ptrs.lookup(gname) ?? 0u64
+                let hu_f: u64 = m.gpu.ptrs.lookup(uname) ?? 0u64
+                let hd_f: u64 = m.gpu.ptrs.lookup(dname) ?? 0u64
+                if m.gpu.on && hg_f != 0u64 && hu_f != 0u64 && hd_f != 0u64 {
+                    let ids_f: [u32; 1] = [e.to_u32()]
+                    let ws_f: [f32; 1] = [wj]
+                    if gpu_moe_ffn(kind_ty(gk), hg_f, hu_f, tg.ne0, tg.ne1, kind_ty(dk), hd_f, td.ne0, td.ne1, ids_f, ws_f, 0, 0u64, 0u64, tg.ne0, 0, 0u64, td.ne0, 0.0, false, cur_t, mut down) {
+                        for i in 0..ne { part[po + i] = down[i] }
+                        fused_ok = true
+                    }
+                }
+                if !fused_ok {
+                    lin_off(m, gname, e * n_ff, n_ff, cur_t, mut gate)
+                    lin_off(m, uname, e * n_ff, n_ff, cur_t, mut up)
+                    for i in 0..n_ff { act[i] = silu(gate[i]) * up[i] }
+                    lin_off(m, dname, e * ne, ne, act, mut down)
+                    for i in 0..ne { part[po + i] = down[i] * wj }
+                }
+                done += 1u64
+            } else {
+                let ids_sl: [u64] = gtok[gs .. gs + nv]
+                let gpu_g: bool = m.gpu.on && m.gpu.ptrs.contains_str(gname)
+                let gpu_u: bool = m.gpu.on && m.gpu.ptrs.contains_str(uname)
+                let gpu_d: bool = m.gpu.on && m.gpu.ptrs.contains_str(dname)
+                let use_gu: bool = gpu_g || gpu_u
+                let xraw_g = Vec.filled<f32>(if use_gu { nv * ne } else { 0u64 }, 0.0)
+                if use_gu {
+                    for s in 0..nv {
+                        let t: u64 = ids_sl[s]
+                        let cb: u64 = t * ne
+                        let xo: u64 = s * ne
+                        for i in 0..ne { xraw_g[xo + i] = cur[cb + i] }
+                    }
+                }
+                let gres: Vec<f32> = moe_group_matvec(m, gname, tg, e * n_ff, n_ff, gk, bg, rg, gpu_g, xraw_g, cur_acts, ids_sl, nv)
+                let ures: Vec<f32> = moe_group_matvec(m, uname, tu, e * n_ff, n_ff, uk, bu, ru, gpu_u, xraw_g, cur_acts, ids_sl, nv)
+                let act_b = Vec.filled<f32>(nv * n_ff, 0.0)
+                for s in 0..nv {
+                    let sb: u64 = s * n_ff
+                    for i in 0..n_ff {
+                        act_b[sb + i] = silu(gres[sb + i]) * ures[sb + i]
+                    }
+                }
+                for s in 0..nv {
+                    act_mul_set(act_b[s * n_ff .. (s + 1u64) * n_ff], s, mut down_acts)
+                }
+                let dres: Vec<f32> = moe_group_matvec(m, dname, td, e * ne, ne, dk, bd, rd, gpu_d, act_b, down_acts, dids, nv)
+                for s in 0..nv {
+                    let slot: u64 = gslot[gs + s]
+                    let wj: f32 = gw[gs + s]
+                    let po: u64 = slot * ne
+                    let dbase: u64 = s * ne
+                    for i in 0..ne { part[po + i] = dres[dbase + i] * wj }
+                }
+                done += nv
+            }
+        }
+    }
+    }
+    std.tasks.par_for_chunks_mut(mut out, ne, |t, mut ob| {
+        let cb: u64 = t * ne
+        for i in 0..ne { ob[i] = 0.0 }
+        let sb0: u64 = t * n_used
+        for j in 0..n_used {
+            if cpu_par {
+                let pos: u64 = inv_pos[sb0 + j]
+                if pos < n4slots {
+                    let po: u64 = pos * ne
+                    for i in 0..ne { ob[i] += part4[po + i] }
+                } else {
+                    let po: u64 = (pos - n4slots) * ne
+                    for i in 0..ne { ob[i] += part8[po + i] }
+                }
+            } else {
+                let po: u64 = (sb0 + j) * ne
+                for i in 0..ne { ob[i] += part[po + i] }
+            }
+        }
+        let cur_t: [f32] = cur[cb .. cb + ne]
+        let sd: f32 = 0.0
+        for i in 0..ne { sd += sgv[i] * cur_t[i] }
+        let sg: f32 = sigmoid(sd)
+        for i in 0..ne { ob[i] += down_s[cb + i] * sg }
+    })
+    out
+}
+
+priv fn gdn_layer_batch(m: Model4, cfg: HParams, cur: [f32], nt: u64, mut st: State, il: u32, use_gpu: bool, mut qkv_ck: [f32], mut beta_ck: [f32], mut g_ck: [f32]) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let kd: u64 = cfg.n_key_dim().to_u64()
+    let vd: u64 = cfg.n_value_dim().to_u64()
+    let ch: u64 = cfg.n_conv_channels().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let hd: u64 = cfg.ssm_d_state.to_u64()
+    let nkh: u64 = cfg.ssm_n_group.to_u64()
+    let nvh: u64 = cfg.ssm_dt_rank.to_u64()
+    let ck: u32 = cfg.ssm_d_conv
+    let qkv_len: u64 = 2 * kd + 2 * vd
+    let ba_len: u64 = 2 * nvh
+    let qkvz_all = Vec.filled<f32>(nt * qkv_len, 0.0)
+    lin_batch(m, "blk.${il}.attn_qkv_gate.weight", cur, nt, mut qkvz_all)
+    let voff: u64 = il.to_u64() * nvh
+    let dt: [f32] = m.stat.ssm_dt_bias[voff .. voff + nvh]
+    let av: [f32] = m.stat.ssm_a[voff .. voff + nvh]
+    let cwlen: u64 = ck.to_u64() * ch
+    let cwoff: u64 = il.to_u64() * cwlen
+    let noff: u64 = il.to_u64() * hd
+    let gamma: [f32] = m.stat.ssm_norm[noff .. noff + hd]
+    let conv_out = Vec.filled<f32>(ch, 0.0)
+    let beta = Vec.filled<f32>(nvh, 0.0)
+    let g = Vec.filled<f32>(nvh, 0.0)
+    let gated_all = Vec.filled<f32>(nt * vd, 0.0)
+    let ri: u64 = cfg.recr_index(il).to_u64()
+    let conv_sz: u64 = cfg.n_conv_state().to_u64()
+    let coff: u64 = ri * conv_sz
+    let gs: u64 = cfg.n_gdn_state().to_u64()
+    let soff: u64 = ri * gs
+    let zbase: u64 = 2u64 * kd + vd
+    let gpu_b: bool = use_gpu && m.gpu.on && nt >= 2u64 && hd == 128u64
+    let gb_all = Vec.filled<f32>(nt * nvh, 0.0)
+    let bb_all = Vec.filled<f32>(nt * nvh, 0.0)
+    let beta_gpu: bool = false
+    if use_gpu && m.gpu.on && hd == 128u64 && nt >= 32u64 {
+        let bnm: str = "blk.${il}.ssm_beta_alpha.weight"
+        if m.gpu.ptrs.lookup(bnm) is .Some(hb) {
+            let tb: TensorRef = tget(m.store, bnm)
+            if kind_ty(tb.kind) == 8i32 {
+                if gpu_gdn_beta_batch(ri.to_u32(), kind_ty(tb.kind), hb, tb.ne0, tb.ne1, dt, av, cur, nt, mut gb_all, mut bb_all) {
+                    beta_gpu = true
+                }
+            }
+        }
+    }
+    let ba_n: u64 = if beta_gpu { 1u64 } else { nt * ba_len }
+    let ba_all = Vec.filled<f32>(ba_n, 0.0)
+    if !beta_gpu {
+        lin_batch(m, "blk.${il}.ssm_beta_alpha.weight", cur, nt, mut ba_all)
+    }
+    if m.gpu.on {
+        let hist0 = st.gdn_conv.slice_mut(coff, coff + conv_sz)
+        let hex: i32 = gpu_gdn_hist_export(ri.to_u32(), hist0)
+        assert hex >= 0
+    }
+    if gpu_b {
+        let q_all = Vec.filled<f32>(nt * kd, 0.0)
+        let k_all = Vec.filled<f32>(nt * kd, 0.0)
+        let v_all = Vec.filled<f32>(nt * vd, 0.0)
+        let g_all = Vec.filled<f32>(nt * nvh, 0.0)
+        let b_all = Vec.filled<f32>(nt * nvh, 0.0)
+        let out_all = Vec.filled<f32>(nt * vd, 0.0)
+        for t in 0..nt {
+            let qb: u64 = t * qkv_len
+            let bb: u64 = t * ba_len
+            let qkvz: [f32] = qkvz_all[qb .. qb + qkv_len]
+            let gb: u64 = t * nvh
+            if beta_gpu {
+                for h in 0..nvh {
+                    beta[h] = bb_all[gb + h]
+                    g[h] = gb_all[gb + h]
+                }
+            } else {
+                for h in 0..nvh { beta[h] = sigmoid(ba_all[bb + h]) }
+                for h in 0..nvh { g[h] = softplus(ba_all[bb + nvh + h] + dt[h]) * av[h] }
+            }
+            for h in 0..nvh {
+                b_all[gb + h] = beta[h]
+                g_all[gb + h] = g[h]
+            }
+            if qkv_ck.len() > 0 {
+                let cb: u64 = (ri * nt + t) * ch
+                for i in 0..ch { qkv_ck[cb + i] = qkvz[i] }
+                let bck: u64 = (ri * nt + t) * nvh
+                for h in 0..nvh {
+                    beta_ck[bck + h] = beta[h]
+                    g_ck[bck + h] = g[h]
+                }
+            }
+            let hist = st.gdn_conv.slice_mut(coff, coff + conv_sz)
+            if ck == 4u32 {
+                let wt: [f32] = m.stat.ssm_conv_t[cwoff .. cwoff + cwlen]
+                gdn_conv4_silu_hist(mut hist, qkvz[0..ch], wt, ch, mut conv_out)
+            } else {
+                let cw: [f32] = m.stat.ssm_conv[cwoff .. cwoff + cwlen]
+                ssm_conv1d_step(hist, qkvz[0..ch], cw, cfg.n_conv_channels(), ck, mut conv_out)
+                let rows: u64 = (ck - 1).to_u64()
+                for i in 0..(rows - 1) * ch { hist[i] = hist[i + ch] }
+                for c in 0..ch { hist[(rows - 1) * ch + c] = qkvz[c] }
+                for i in 0..ch { conv_out[i] = silu(conv_out[i]) }
+            }
+            let qo: u64 = t * kd
+            let vo: u64 = t * vd
+            let qos = q_all.slice_mut(qo, qo + kd)
+            let kos = k_all.slice_mut(qo, qo + kd)
+            let vos = v_all.slice_mut(vo, vo + vd)
+            gdn_qk_l2norm(conv_out[0..kd], eps, nkh, hd, mut qos)
+            gdn_qk_l2norm(conv_out[kd..2u64 * kd], eps, nkh, hd, mut kos)
+            for i in 0..vd { vos[i] = conv_out[2u64 * kd + i] }
+        }
+        if m.gpu.on { gpu_gdn_hist_dirty(ri.to_u32()) }
+        let sl = st.gdn_s.slice_mut(soff, soff + gs)
+        let gpu_ok: bool = gpu_gdn_batch(ri.to_u32(), q_all, k_all, v_all, g_all, b_all, mut sl, mut out_all, nt, hd.to_u32(), nkh.to_u32(), nvh.to_u32(), if st.pos == 0u64 { 2 } else { 0 })
+        if !gpu_ok {
+            let ex: i32 = gpu_gdn_export(ri.to_u32(), mut sl)
+            assert ex >= 0
+            let delta = Vec.filled<f32>(hd, 0.0)
+            for t in 0..nt {
+                let qo: u64 = t * kd
+                let vo: u64 = t * vd
+                let gb: u64 = t * nvh
+                let qs: [f32] = q_all[qo .. qo + kd]
+                let ks: [f32] = k_all[qo .. qo + kd]
+                let vs: [f32] = v_all[vo .. vo + vd]
+                let gs2: [f32] = g_all[gb .. gb + nvh]
+                let bs: [f32] = b_all[gb .. gb + nvh]
+                let oo = out_all.slice_mut(vo, vo + vd)
+                gdn_step(qs, ks, vs, gs2, bs, mut sl, mut oo, cfg.ssm_d_state, cfg.ssm_n_group, cfg.ssm_dt_rank, mut delta)
+            }
+        }
+        std.tasks.par_for_chunks_mut(mut gated_all, vd, |t, mut gsl| {
+            let qb: u64 = t * qkv_len
+            let gb: u64 = t * vd
+            let xo: [f32] = out_all[gb .. gb + vd]
+            let zs: [f32] = qkvz_all[qb + zbase .. qb + zbase + vd]
+            gdn_gate_rows(xo, gamma, zs, eps, nvh, hd, mut gsl)
+        })
+    } else {
+        let qn = Vec.filled<f32>(kd, 0.0)
+        let kn = Vec.filled<f32>(kd, 0.0)
+        let gdn_out = Vec.filled<f32>(vd, 0.0)
+        let delta = Vec.filled<f32>(hd, 0.0)
+        for t in 0..nt {
+            let qb: u64 = t * qkv_len
+            let bb: u64 = t * ba_len
+            let qkvz: [f32] = qkvz_all[qb .. qb + qkv_len]
+            let gb: u64 = t * nvh
+            if beta_gpu {
+                for h in 0..nvh {
+                    beta[h] = bb_all[gb + h]
+                    g[h] = gb_all[gb + h]
+                }
+            } else {
+                for h in 0..nvh { beta[h] = sigmoid(ba_all[bb + h]) }
+                for h in 0..nvh { g[h] = softplus(ba_all[bb + nvh + h] + dt[h]) * av[h] }
+            }
+            if qkv_ck.len() > 0 {
+                let cb: u64 = (ri * nt + t) * ch
+                for i in 0..ch { qkv_ck[cb + i] = qkvz[i] }
+                let bck: u64 = (ri * nt + t) * nvh
+                for h in 0..nvh {
+                    beta_ck[bck + h] = beta[h]
+                    g_ck[bck + h] = g[h]
+                }
+            }
+            let hist = st.gdn_conv.slice_mut(coff, coff + conv_sz)
+            if ck == 4u32 {
+                let wt: [f32] = m.stat.ssm_conv_t[cwoff .. cwoff + cwlen]
+                gdn_conv4_silu_hist(mut hist, qkvz[0..ch], wt, ch, mut conv_out)
+            } else {
+                let cw: [f32] = m.stat.ssm_conv[cwoff .. cwoff + cwlen]
+                ssm_conv1d_step(hist, qkvz[0..ch], cw, cfg.n_conv_channels(), ck, mut conv_out)
+                let rows: u64 = (ck - 1).to_u64()
+                for i in 0..(rows - 1) * ch { hist[i] = hist[i + ch] }
+                for c in 0..ch { hist[(rows - 1) * ch + c] = qkvz[c] }
+                for i in 0..ch { conv_out[i] = silu(conv_out[i]) }
+            }
+            gdn_qk_l2norm(conv_out[0..kd], eps, nkh, hd, mut qn)
+            gdn_qk_l2norm(conv_out[kd..2u64 * kd], eps, nkh, hd, mut kn)
+            let vv: [f32] = conv_out[2u64 * kd .. 2u64 * kd + vd]
+            let sl = st.gdn_s.slice_mut(soff, soff + gs)
+            let gpu_ok: bool = false
+            if use_gpu && m.gpu.on {
+                if gpu_gdn(ri.to_u32(), qn, kn, vv, g, beta, mut sl, mut gdn_out, cfg.ssm_d_state, cfg.ssm_n_group, cfg.ssm_dt_rank, if st.pos == 0u64 && t == 0u64 { 2 } else { 0 }) {
+                    gpu_ok = true
+                }
+            }
+            if !gpu_ok {
+                let ex: i32 = gpu_gdn_export(ri.to_u32(), mut sl)
+                assert ex >= 0
+                gdn_step(qn, kn, vv, g, beta, mut sl, mut gdn_out, cfg.ssm_d_state, cfg.ssm_n_group, cfg.ssm_dt_rank, mut delta)
+            }
+            let gb: u64 = t * vd
+            let zs: [f32] = qkvz[zbase .. zbase + vd]
+            let gsl = gated_all.slice_mut(gb, gb + vd)
+            gdn_gate_rows(gdn_out, gamma, zs, eps, nvh, hd, mut gsl)
+        }
+        if m.gpu.on { gpu_gdn_hist_dirty(ri.to_u32()) }
+    }
+    let out = Vec.filled<f32>(nt * ne, 0.0)
+    lin_batch(m, "blk.${il}.ssm_out.weight", gated_all, nt, mut out)
+    out
+}
+
+priv fn attn_layer_batch(m: Model4, cfg: HParams, cur: [f32], nt: u64, mut st: State, il: u32, p0: u32, use_gpu: bool, mut raw_ck: [f32]) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let n_attn: u64 = cfg.n_attn_layers().to_u64()
+    let ar: u64 = cfg.attn_index(il).to_u64()
+    let nhead: u64 = cfg.n_head.to_u64()
+    let nkvh: u64 = cfg.n_head_kv.to_u64()
+    let hdim: u64 = cfg.n_embd_head_k.to_u64()
+    let idx_dim: u64 = cfg.indexer_head_size.to_u64()
+    let nidx: u64 = cfg.indexer_n_head.to_u64()
+    let nrot: u32 = cfg.n_rot
+    let eps: f32 = cfg.f_norm_rms_eps
+    let half: u64 = (nrot / 2).to_u64()
+    let ioff: u64 = il.to_u64() * idx_dim
+    let hoff2: u64 = il.to_u64() * hdim
+    let qnorm_w: [f32] = m.stat.idx_q_norm[ioff .. ioff + idx_dim]
+    let knorm_w: [f32] = m.stat.idx_k_norm[ioff .. ioff + idx_dim]
+    let qn_w: [f32] = m.stat.attn_q_norm[hoff2 .. hoff2 + hdim]
+    let kn_w: [f32] = m.stat.attn_k_norm[hoff2 .. hoff2 + hdim]
+    let n_proj: u64 = nidx * idx_dim
+    let q_full_len: u64 = nhead * hdim * 2
+    let q_len: u64 = nhead * hdim
+    let kv_len: u64 = nkvh * hdim
+    let kvlay: u64 = 2 * nkvh * hdim
+    let kv_stride: u64 = n_attn * kvlay
+    let kbase: u64 = ar * kvlay
+    let vbase: u64 = kbase + nkvh * hdim
+    let max_kv: u64 = p0.to_u64() + nt
+    let max_pool: u64 = max_kv / 4
+    let sc_max: u64 = if max_pool > 0 { max_pool } else { 1 }
+    let need_scores: bool = max_pool > (cfg.indexer_top_k / cfg.indexer_kpool).to_u64()
+    let iq_raw_all = Vec.filled<f32>(if need_scores { nt * n_proj } else { 1u64 }, 0.0)
+    if need_scores {
+        lin_batch(m, "blk.${il}.indexer.q_proj.weight", cur, nt, mut iq_raw_all)
+    }
+    let kraw_all = Vec.filled<f32>(nt * idx_dim, 0.0)
+    lin_batch(m, "blk.${il}.indexer.k_proj.weight", cur, nt, mut kraw_all)
+    let qfull_all = Vec.filled<f32>(nt * q_full_len, 0.0)
+    lin_batch(m, "blk.${il}.attn_q.weight", cur, nt, mut qfull_all)
+    let kraw2_all = Vec.filled<f32>(nt * kv_len, 0.0)
+    lin_batch(m, "blk.${il}.attn_k.weight", cur, nt, mut kraw2_all)
+    let v_all_all = Vec.filled<f32>(nt * kv_len, 0.0)
+    lin_batch(m, "blk.${il}.attn_v.weight", cur, nt, mut v_all_all)
+    let cos_v = Vec.filled<f32>(half, 0.0)
+    let sin_v = Vec.filled<f32>(half, 0.0)
+    let c2 = Vec.filled<f32>(half, 0.0)
+    let s2v = Vec.filled<f32>(half, 0.0)
+    let iq = Vec.filled<f32>(n_proj, 0.0)
+    let tmp128 = Vec.filled<f32>(idx_dim, 0.0)
+    let roped = Vec.filled<f32>(idx_dim, 0.0)
+    let mean = Vec.filled<f32>(idx_dim, 0.0)
+    let q_all_all = Vec.filled<f32>(nt * q_len, 0.0)
+    let gate_all_all = Vec.filled<f32>(nt * q_len, 0.0)
+    let qtmp = Vec.filled<f32>(hdim, 0.0)
+    let qroped = Vec.filled<f32>(hdim, 0.0)
+    let k_all = Vec.filled<f32>(kv_len, 0.0)
+    let attn_out_all = Vec.filled<f32>(nt * q_len, 0.0)
+    let mask_all = Vec.filled<u8>(nt * max_kv, 0)
+    let allowed_buf = Vec.filled<u8>(max_kv, 0)
+    let usedp_buf = Vec.filled<u8>(sc_max, 0)
+    let scores_buf = Vec.filled<f32>(sc_max, 0.0)
+    let ascore = Vec.filled<f32>(max_kv, 0.0)
+    let kq_scale: f32 = 1.0 / hdim.to_f32().sqrt()
+    let idx_scale: f32 = 1.0 / idx_dim.to_f32().sqrt()
+    let quota: u64 = (cfg.indexer_top_k / cfg.indexer_kpool).to_u64()
+    for t in 0..nt {
+        let p: u32 = p0 + t.to_u32()
+        let pu: u64 = p.to_u64()
+        let n_kv: u32 = p + 1u32
+        let n_pool: u64 = ((p + 1u32) / 4u32).to_u64()
+        let sc_len: u64 = if n_pool > 0 { n_pool } else { 1 }
+        let mb: u64 = t * max_kv
+        rope_cos_sin(p, nrot, cfg.rope_freq_base, mut cos_v, mut sin_v)
+        let kb0: u64 = t * idx_dim
+        let kraw_t: [f32] = kraw_all[kb0 .. kb0 + idx_dim]
+        if raw_ck.len() > 0 {
+            let rcb: u64 = (t * n_attn + ar) * idx_dim
+            for i in 0..idx_dim { raw_ck[rcb + i] = kraw_t[i] }
+        }
+        let slot: u64 = pu % 4
+        let roff: u64 = (slot * n_attn + ar) * idx_dim
+        for i in 0..idx_dim { st.idx_raw[roff + i] = kraw_t[i] }
+        if slot == 3 {
+            for i in 0..idx_dim { mean[i] = 0.0 }
+            for s2 in 0..4u64 {
+                let o2: u64 = (s2 * n_attn + ar) * idx_dim
+                for i in 0..idx_dim { mean[i] += st.idx_raw[o2 + i] }
+            }
+            for i in 0..idx_dim { mean[i] = mean[i] * 0.25 }
+            rmsnorm_row(mean, knorm_w, eps, mut tmp128)
+            let bpos: u32 = p - 3u32
+            rope_cos_sin(bpos, nrot, cfg.rope_freq_base, mut c2, mut s2v)
+            rope_apply(tmp128, nrot, c2, s2v, mut roped)
+            let blk: u64 = pu / 4
+            let pw: u64 = (blk * n_attn + ar) * idx_dim
+            for i in 0..idx_dim { st.idx_pool[pw + i] = roped[i] }
+        }
+        if n_pool > quota {
+            if need_scores {
+                let ib0: u64 = t * n_proj
+                let iq_raw_t: [f32] = iq_raw_all[ib0 .. ib0 + n_proj]
+                for h in 0..nidx {
+                    let off: u64 = h * idx_dim
+                    let xh: [f32] = iq_raw_t[off..off + idx_dim]
+                    rmsnorm_row(xh, qnorm_w, eps, mut tmp128)
+                    rope_apply(tmp128, nrot, cos_v, sin_v, mut roped)
+                    for i in 0..idx_dim { iq[off + i] = roped[i] }
+                }
+                for b in 0..n_pool {
+                    let poff: u64 = (b * n_attn + ar) * idx_dim
+                    let kb: [f32] = st.idx_pool[poff .. poff + idx_dim]
+                    let sc: f32 = 0.0
+                    for h in 0..nidx {
+                        let qoff: u64 = h * idx_dim
+                        let qh: [f32] = iq[qoff .. qoff + idx_dim]
+                        let d: f32 = dot_f32_simd(qh, kb)
+                        if d > 0.0 { sc += d }
+                    }
+                    scores_buf[b] = sc * idx_scale
+                }
+            }
+            let allowed = allowed_buf.slice_mut(0, n_kv.to_u64())
+            let usedp = usedp_buf.slice_mut(0, sc_len)
+            qsa_mask_from_scores(scores_buf, n_pool.to_u32(), cfg.indexer_top_k, cfg.indexer_kpool, n_kv, mut allowed, mut usedp)
+            for c in 0..n_kv.to_u64() { mask_all[mb + c] = allowed[c] }
+        } else {
+            for c in 0..n_kv.to_u64() { mask_all[mb + c] = 1 }
+        }
+        let qb0: u64 = t * q_full_len
+        let qfull_t: [f32] = qfull_all[qb0 .. qb0 + q_full_len]
+        let qab0: u64 = t * q_len
+        for h in 0..nhead {
+            let src: u64 = h * hdim * 2
+            let qh: [f32] = qfull_t[src..src + hdim]
+            rmsnorm_row(qh, qn_w, eps, mut qtmp)
+            rope_apply(qtmp, nrot, cos_v, sin_v, mut qroped)
+            for i in 0..hdim {
+                q_all_all[qab0 + h * hdim + i] = qroped[i]
+                gate_all_all[qab0 + h * hdim + i] = qfull_t[src + hdim + i]
+            }
+        }
+        let k2b0: u64 = t * kv_len
+        let kraw2_t: [f32] = kraw2_all[k2b0 .. k2b0 + kv_len]
+        for h in 0..nkvh {
+            let off: u64 = h * hdim
+            let kh: [f32] = kraw2_t[off..off + hdim]
+            rmsnorm_row(kh, kn_w, eps, mut qtmp)
+            rope_apply(qtmp, nrot, cos_v, sin_v, mut qroped)
+            for i in 0..hdim { k_all[off + i] = qroped[i] }
+        }
+        let cell: u64 = pu * kv_stride
+        for i in 0..kv_len { st.kv[cell + kbase + i] = k_all[i] }
+        let v_t: [f32] = v_all_all[k2b0 .. k2b0 + kv_len]
+        for i in 0..kv_len { st.kv[cell + vbase + i] = v_t[i] }
+    }
+    let attn_ok: bool = false
+    if use_gpu && m.gpu.on {
+        if gpu_attn_batch(ar.to_u32(), q_all_all, st.kv, p0, nt.to_u32(), mask_all, max_kv.to_u32(), cfg.n_head, cfg.n_head_kv, cfg.n_embd_head_k, kq_scale, kv_stride, kbase, vbase, mut attn_out_all, p0 == 0u32) {
+            attn_ok = true
+        }
+    }
+    if !attn_ok {
+        for t in 0..nt {
+            let p: u32 = p0 + t.to_u32()
+            let n_kv: u32 = p + 1u32
+            let ab0: u64 = t * q_len
+            let qab0: u64 = t * q_len
+            let qslice: [f32] = q_all_all[qab0 .. qab0 + q_len]
+            let mb: u64 = t * max_kv
+            let mrow: [u8] = mask_all[mb .. mb + n_kv.to_u64()]
+            let ao = attn_out_all.slice_mut(ab0, ab0 + q_len)
+            attention_token(qslice, st.kv, n_kv, mrow, cfg.n_head, cfg.n_head_kv, cfg.n_embd_head_k, kq_scale, kv_stride, kbase, vbase, mut ao, mut ascore)
+        }
+    }
+    for t in 0..nt {
+        let ab0: u64 = t * q_len
+        for i in 0..q_len {
+            attn_out_all[ab0 + i] = attn_out_all[ab0 + i] * sigmoid(gate_all_all[ab0 + i])
+        }
+    }
+    let out = Vec.filled<f32>(nt * ne, 0.0)
+    lin_batch(m, "blk.${il}.attn_output.weight", attn_out_all, nt, mut out)
+    out
+}
+
+priv fn ple_apply_batch(m: Model4, cfg: HParams, mut res: [f32], nt: u64, emb_all: [f32], mut st: State, mut ple_ck: [f32]) needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let il: u32 = cfg.ple_layer
+    let key_all = Vec.filled<f32>(nt * hcd, 0.0)
+    lin_batch(m, "blk.${il}.ple_key.weight", emb_all, nt, mut key_all)
+    let value_all = Vec.filled<f32>(nt * ne, 0.0)
+    lin_batch(m, "blk.${il}.ple_value.weight", emb_all, nt, mut value_all)
+    let goff: u64 = il.to_u64() * hcd
+    let gk: [f32] = m.stat.ple_norm_key[goff .. goff + hcd]
+    let gq: [f32] = m.stat.ple_norm_query[goff .. goff + hcd]
+    let gc: [f32] = m.stat.ple_norm_conv[goff .. goff + hcd]
+    let kn = Vec.filled<f32>(hcd, 0.0)
+    let qn = Vec.filled<f32>(hcd, 0.0)
+    let gate = Vec.filled<f32>(hcu, 0.0)
+    let gated = Vec.filled<f32>(hcd, 0.0)
+    let normed = Vec.filled<f32>(hcd, 0.0)
+    let zout = Vec.filled<f32>(hcd, 0.0)
+    let kk: u64 = cfg.ple_conv_kernel.to_u64()
+    let dil: u64 = cfg.ple_ngram_size.to_u64()
+    let hrows: u64 = (kk - 1) * dil
+    let cwoff: u64 = il.to_u64() * kk * hcd
+    let cw: [f32] = m.stat.ple_conv[cwoff .. cwoff + kk * hcd]
+    let psz: u64 = cfg.n_ple_hist().to_u64()
+    let inv_sqrt: f32 = 1.0 / ne.to_f32().sqrt()
+    for t in 0..nt {
+        let kb: u64 = t * hcd
+        let vb: u64 = t * ne
+        let rb: u64 = t * hcd
+        group_norm_gamma(key_all[kb .. kb + hcd], gk, ne, hcu, eps, mut kn)
+        group_norm_gamma(res[rb .. rb + hcd], gq, ne, hcu, eps, mut qn)
+        for s in 0..hcu {
+            let d: f32 = 0.0
+            for e in 0..ne { d += kn[s * ne + e] * qn[s * ne + e] }
+            let sv: f32 = d * inv_sqrt
+            let av: f32 = sv.abs()
+            if av < 1e-6 { av = 1e-6 }
+            let sgn: f32 = if sv > 0.0 { 1.0 } else if sv < 0.0 { -1.0 } else { 0.0 }
+            gate[s] = sigmoid(sgn * av.sqrt())
+        }
+        for s in 0..hcu {
+            for e in 0..ne { gated[s * ne + e] = value_all[vb + e] * gate[s] }
+        }
+        group_norm_gamma(gated, gc, ne, hcu, eps, mut normed)
+        let hist = st.ple_conv.slice_mut(0, psz)
+        for c in 0..hcd {
+            let acc: f32 = 0.0
+            for k in 0..kk {
+                let xv: f32 = if k + 1 < kk { hist[k * dil * hcd + c] } else { normed[c] }
+                acc += cw[c * kk + k] * xv
+            }
+            zout[c] = silu(acc)
+        }
+        for i in 0..(hrows - 1) * hcd { hist[i] = hist[i + hcd] }
+        for c in 0..hcd { hist[(hrows - 1) * hcd + c] = normed[c] }
+        if ple_ck.len() > 0 {
+            let pb: u64 = t * psz
+            for i in 0..psz { ple_ck[pb + i] = st.ple_conv[i] }
+        }
+        for i in 0..hcd { res[rb + i] = res[rb + i] + gated[i] + zout[i] }
+    }
+}
+
+pub fn forward_batch(m: Model4, mut st: State, tokens: [u32]) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let n: u64 = tokens.len()
+    let chunk: u64 = 1024u64
+    if n <= chunk {
+        return forward_batch_chunk(m, mut st, tokens)
+    }
+    let logits = Vec.filled<f32>(m.cfg.n_vocab.to_u64(), 0.0)
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = if i + chunk < n { i + chunk } else { n }
+        let part: [u32] = tokens[i..j]
+        logits = forward_batch_chunk(m, mut st, part)
+        i = j
+    }
+    logits
+}
+
+priv fn forward_batch_chunk(m: Model4, mut st: State, tokens: [u32]) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let nt: u64 = tokens.len()
+    let cfg: HParams = m.cfg
+    if nt == 0 {
+        return Vec.filled<f32>(cfg.n_vocab.to_u64(), 0.0)
+    }
+    if nt == 1 {
+        return forward_token(m, mut st, tokens[0])
+    }
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let nh: u64 = cfg.ple_n_heads.to_u64()
+    let phd: u64 = cfg.ple_head_dim.to_u64()
+    let emb_len: u64 = nh * phd
+    let emb_all = Vec.filled<f32>(nt * emb_len, 0.0)
+    let rows = Vec.filled<u64>(nh, 0)
+    let mults: [u64; 3] = [cfg.mult0, cfg.mult1, cfg.mult2]
+    let ttab: TensorRef = tget(m.store, "per_layer_token_embd.weight")
+    let tsb: [u8] = tensor_bytes(m.store, ttab)
+    let trb: u64 = row_bytes(ttab)
+    let p1: i64 = st.prev_tok[0]
+    let p2: i64 = st.prev_tok[1]
+    for t in 0..nt {
+        let tok: u32 = tokens[t]
+        if cfg.has_ple {
+            ple_row_indices(tok, p1, p2, cfg.ple_eos_token_id, mults, cfg.head_offsets, cfg.head_vocabs, cfg.ple_heads_per_ngram, cfg.ple_ngram_size, mut rows)
+            let eb: u64 = t * emb_len
+            for h in 0..nh {
+                let off: u64 = rows[h] * trb
+                let eh = emb_all.slice_mut(eb + h * phd, eb + (h + 1) * phd)
+                let _ = dequant_row(ttab.kind, tsb[off..off + trb], mut eh)
+            }
+        }
+        p2 = p1
+        p1 = tok.to_u64().to_i64()
+    }
+    let n_attn: u64 = cfg.n_attn_layers().to_u64()
+    let nkvh: u64 = cfg.n_head_kv.to_u64()
+    let hdim: u64 = cfg.n_embd_head_k.to_u64()
+    let kvlay: u64 = 2 * nkvh * hdim
+    let kv_stride: u64 = n_attn * kvlay
+    let idx_dim: u64 = cfg.indexer_head_size.to_u64()
+    let p0u: u64 = st.pos
+    let need_kv: u64 = (p0u + nt) * kv_stride
+    if st.kv.len() < need_kv {
+        st.kv.reserve(need_kv - st.kv.len())
+        while st.kv.len() < need_kv { st.kv.push(0.0) }
+    }
+    let need_pool: u64 = ((p0u + nt) / 4) * n_attn * idx_dim
+    if st.idx_pool.len() < need_pool {
+        st.idx_pool.reserve(need_pool - st.idx_pool.len())
+        while st.idx_pool.len() < need_pool { st.idx_pool.push(0.0) }
+    }
+    let res: Vec<f32> = Vec.filled<f32>(nt * hcd, 0.0)
+    let emb_tmp = Vec.filled<f32>(ne, 0.0)
+    for t in 0..nt {
+        lding(m.store, "token_embd.weight", tokens[t].to_u64(), mut emb_tmp)
+        let rb: u64 = t * hcd
+        for s in 0..hcu {
+            for i in 0..ne { res[rb + s * ne + i] = emb_tmp[i] }
+        }
+    }
+    let p0: u32 = st.pos.to_u32()
+    let ck_a: Vec<f32> = Vec.new()
+    let ck_b: Vec<f32> = Vec.new()
+    let ck_c: Vec<f32> = Vec.new()
+    let ck_d: Vec<f32> = Vec.new()
+    let ck_e: Vec<f32> = Vec.new()
+    for il in 0..cfg.n_layer {
+        if cfg.is_ple(il) {
+            ple_apply_batch(m, cfg, mut res, nt, emb_all, mut st, mut ck_e)
+        }
+        let (mixed, inject) = hc_mix_batch(m, cfg, res, nt, il, false)
+        let cur: Vec<f32> = if cfg.is_recr(il) {
+            gdn_layer_batch(m, cfg, mixed, nt, mut st, il, m.gpu.on, mut ck_a, mut ck_b, mut ck_c)
+        } else {
+            attn_layer_batch(m, cfg, mixed, nt, mut st, il, p0, m.gpu.on, mut ck_d)
+        }
+        hc_combine_batch(mut res, cur, inject, nt, ne, hcu)
+        let (mixed2, inject2) = hc_mix_batch(m, cfg, res, nt, il, true)
+        let cur2: Vec<f32> = moe_ffn_batch(m, cfg, mixed2, nt, il)
+        hc_combine_batch(mut res, cur2, inject2, nt, ne, hcu)
+    }
+    let lastb: u64 = (nt - 1) * hcd
+    let mixed3: Vec<f32> = hc_head_mix(m, cfg, res[lastb .. lastb + hcd], "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight")
+    let logits = Vec.filled<f32>(cfg.n_vocab.to_u64(), 0.0)
+    lin(m, "output.weight", mixed3, mut logits)
+    st.prev_tok[0] = p1
+    st.prev_tok[1] = p2
+    st.pos = st.pos + nt
+    logits
+}
+
+pub struct BatchLogits {
+    pub logits: Vec<f32>,
+    pub h: Vec<f32>,
+}
+
+pub struct BatchVerify {
+    pub logits: Vec<f32>,
+    pub h: Vec<f32>,
+    pub nt: u64,
+    pub qkv_ck: Vec<f32>,
+    pub beta_ck: Vec<f32>,
+    pub g_ck: Vec<f32>,
+    pub raw_ck: Vec<f32>,
+    pub ple_ck: Vec<f32>,
+}
+
+pub struct TrunkSnap {
+    pub gdn_s: Vec<f32>,
+    pub gdn_conv: Vec<f32>,
+    pub idx_raw: Vec<f32>,
+    pub kv_len: u64,
+    pub idx_pool_len: u64,
+    pub pos: u64,
+    pub prev0: i64,
+    pub prev1: i64,
+    pub gpu_snap: bool,
+}
+
+pub fn trunk_snapshot(m: Model4, cfg: HParams, st: State) -> TrunkSnap needs { Qk } {
+    let gpu_snap: bool = if m.gpu.on { gpu_gdn_snapshot() } else { false }
+    if m.gpu.on {
+        let n_recr: u64 = cfg.n_recr_layers().to_u64()
+        let conv_sz: u64 = cfg.n_conv_state().to_u64()
+        for ri in 0..n_recr {
+            let coff: u64 = ri * conv_sz
+            let hs: [f32] = st.gdn_conv[coff .. coff + conv_sz]
+            let hex: i32 = gpu_gdn_hist_export(ri.to_u32(), hs)
+            assert hex >= 0
+        }
+    }
+    let gdn_s: Vec<f32> = if m.gpu.on && gpu_snap {
+        Vec.new()
+    } else {
+        let out = st.gdn_s.slice(0, st.gdn_s.len())
+        if m.gpu.on {
+            let n_recr: u64 = cfg.n_recr_layers().to_u64()
+            let gs: u64 = cfg.n_gdn_state().to_u64()
+            for ri in 0..n_recr {
+                let off: u64 = ri * gs
+                let sl = out.slice_mut(off, off + gs)
+                let ex: i32 = gpu_gdn_export(ri.to_u32(), mut sl)
+                assert ex >= 0
+            }
+        }
+        out
+    }
+    TrunkSnap {
+        gdn_s: gdn_s,
+        gdn_conv: st.gdn_conv.slice(0, st.gdn_conv.len()),
+        idx_raw: st.idx_raw.slice(0, st.idx_raw.len()),
+        kv_len: st.kv.len(),
+        idx_pool_len: st.idx_pool.len(),
+        pos: st.pos,
+        prev0: st.prev_tok[0],
+        prev1: st.prev_tok[1],
+        gpu_snap: gpu_snap,
+    }
+}
+
+priv fn hc_head_mix_batch(m: Model4, cfg: HParams, res: [f32], nt: u64, norm_name: str, down_name: str, up_name: str) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let gamma: [f32] = if norm_name == "blk.40.nextn.hc_head_norm.weight" { m.stat.nextn_hc_head_norm.view_of() } else { m.stat.out_hc_norm.view_of() }
+    let inv_hc: f32 = 1.0 / hcu.to_f32()
+    if m.gpu.on {
+        if m.gpu.ptrs.lookup(down_name) is .Some(hd) {
+            if m.gpu.ptrs.lookup(up_name) is .Some(hu) {
+                let td: TensorRef = tget(m.store, down_name)
+                let tu: TensorRef = tget(m.store, up_name)
+                let gid: u32 = if norm_name == "blk.40.nextn.hc_head_norm.weight" { 81u32 } else { 80u32 }
+                let mixed = Vec.filled<f32>(nt * ne, 0.0)
+                let noinj: Vec<f32> = Vec.new()
+                if gpu_hc_mix_batch(kind_ty(td.kind), hd, td.ne0, td.ne1, kind_ty(tu.kind), hu, tu.ne0, tu.ne1, gamma, res, gid, ne, hcu, eps, inv_hc, mut mixed, mut noinj, nt, false) {
+                    return mixed
+                }
+            }
+        }
+    }
+    let xn = Vec.filled<f32>(nt * hcd, 0.0)
+    hc_norm_par(res, gamma, mut xn, ne, hcu, eps, hcd, nt)
+    let td: TensorRef = tget(m.store, down_name)
+    let n_lo: u64 = td.ne1
+    let lo = Vec.filled<f32>(nt * n_lo, 0.0)
+    lin_batch(m, down_name, xn, nt, mut lo)
+    for i in 0..nt * n_lo {
+        lo[i] = silu(lo[i] * inv_hc)
+    }
+    let gate = Vec.filled<f32>(nt * hcd, 0.0)
+    lin_batch(m, up_name, lo, nt, mut gate)
+    let mixed = Vec.filled<f32>(nt * ne, 0.0)
+    hc_mix_par(xn, gate, mut mixed, ne, hcu, hcd, nt, inv_hc)
+    mixed
+}
+
+priv fn batch_core(m: Model4, mut st: State, tokens: [u32], ck_on: bool, all_logits: bool, gpu_state: bool) -> BatchVerify needs { Qk, std.tasks.Tasks } {
+    let nt: u64 = tokens.len()
+    let cfg: HParams = m.cfg
+    if nt == 0 {
+        let zl = Vec.filled<f32>(cfg.n_vocab.to_u64(), 0.0)
+        let zh: Vec<f32> = Vec.new()
+        return BatchVerify { logits: zl, h: zh, nt: 0, qkv_ck: Vec.new(), beta_ck: Vec.new(), g_ck: Vec.new(), raw_ck: Vec.new(), ple_ck: Vec.new() }
+    }
+    let ne: u64 = cfg.n_embd.to_u64()
+    let hcu: u64 = cfg.hc.to_u64()
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let nh: u64 = cfg.ple_n_heads.to_u64()
+    let phd: u64 = cfg.ple_head_dim.to_u64()
+    let emb_len: u64 = nh * phd
+    let emb_all = Vec.filled<f32>(nt * emb_len, 0.0)
+    let rows = Vec.filled<u64>(nh, 0)
+    let mults: [u64; 3] = [cfg.mult0, cfg.mult1, cfg.mult2]
+    let ttab: TensorRef = tget(m.store, "per_layer_token_embd.weight")
+    let tsb: [u8] = tensor_bytes(m.store, ttab)
+    let trb: u64 = row_bytes(ttab)
+    let p1: i64 = st.prev_tok[0]
+    let p2: i64 = st.prev_tok[1]
+    for t in 0..nt {
+        let tok: u32 = tokens[t]
+        if cfg.has_ple {
+            ple_row_indices(tok, p1, p2, cfg.ple_eos_token_id, mults, cfg.head_offsets, cfg.head_vocabs, cfg.ple_heads_per_ngram, cfg.ple_ngram_size, mut rows)
+            let eb: u64 = t * emb_len
+            for h in 0..nh {
+                let off: u64 = rows[h] * trb
+                let eh = emb_all.slice_mut(eb + h * phd, eb + (h + 1) * phd)
+                let _ = dequant_row(ttab.kind, tsb[off..off + trb], mut eh)
+            }
+        }
+        p2 = p1
+        p1 = tok.to_u64().to_i64()
+    }
+    let n_attn: u64 = cfg.n_attn_layers().to_u64()
+    let n_recr: u64 = cfg.n_recr_layers().to_u64()
+    let nkvh: u64 = cfg.n_head_kv.to_u64()
+    let hdim: u64 = cfg.n_embd_head_k.to_u64()
+    let kvlay: u64 = 2 * nkvh * hdim
+    let kv_stride: u64 = n_attn * kvlay
+    let idx_dim: u64 = cfg.indexer_head_size.to_u64()
+    let ch: u64 = cfg.n_conv_channels().to_u64()
+    let nvh: u64 = cfg.ssm_dt_rank.to_u64()
+    let psz: u64 = cfg.n_ple_hist().to_u64()
+    let p0u: u64 = st.pos
+    let need_kv: u64 = (p0u + nt) * kv_stride
+    if st.kv.len() < need_kv {
+        st.kv.reserve(need_kv - st.kv.len())
+        while st.kv.len() < need_kv { st.kv.push(0.0) }
+    }
+    let need_pool: u64 = ((p0u + nt) / 4) * n_attn * idx_dim
+    if st.idx_pool.len() < need_pool {
+        st.idx_pool.reserve(need_pool - st.idx_pool.len())
+        while st.idx_pool.len() < need_pool { st.idx_pool.push(0.0) }
+    }
+    let res: Vec<f32> = Vec.filled<f32>(nt * hcd, 0.0)
+    let emb_tmp = Vec.filled<f32>(ne, 0.0)
+    for t in 0..nt {
+        lding(m.store, "token_embd.weight", tokens[t].to_u64(), mut emb_tmp)
+        let rb: u64 = t * hcd
+        for s in 0..hcu {
+            for i in 0..ne { res[rb + s * ne + i] = emb_tmp[i] }
+        }
+    }
+    let qkv_ck: Vec<f32> = if ck_on { Vec.filled<f32>(n_recr * nt * ch, 0.0) } else { Vec.new() }
+    let beta_ck: Vec<f32> = if ck_on { Vec.filled<f32>(n_recr * nt * nvh, 0.0) } else { Vec.new() }
+    let g_ck: Vec<f32> = if ck_on { Vec.filled<f32>(n_recr * nt * nvh, 0.0) } else { Vec.new() }
+    let raw_ck: Vec<f32> = if ck_on { Vec.filled<f32>(nt * n_attn * idx_dim, 0.0) } else { Vec.new() }
+    let ple_ck: Vec<f32> = if ck_on { Vec.filled<f32>(nt * psz, 0.0) } else { Vec.new() }
+    let p0: u32 = st.pos.to_u32()
+    for il in 0..cfg.n_layer {
+        if cfg.is_ple(il) {
+            ple_apply_batch(m, cfg, mut res, nt, emb_all, mut st, mut ple_ck)
+        }
+        let (mixed, inject) = hc_mix_batch(m, cfg, res, nt, il, false)
+        let cur: Vec<f32> = if cfg.is_recr(il) {
+            gdn_layer_batch(m, cfg, mixed, nt, mut st, il, gpu_state, mut qkv_ck, mut beta_ck, mut g_ck)
+        } else {
+            attn_layer_batch(m, cfg, mixed, nt, mut st, il, p0, gpu_state, mut raw_ck)
+        }
+        hc_combine_batch(mut res, cur, inject, nt, ne, hcu)
+        let (mixed2, inject2) = hc_mix_batch(m, cfg, res, nt, il, true)
+        let cur2: Vec<f32> = moe_ffn_batch(m, cfg, mixed2, nt, il)
+        hc_combine_batch(mut res, cur2, inject2, nt, ne, hcu)
+    }
+    let h_out = Vec.filled<f32>(nt * hcd, 0.0)
+    for t in 0..nt {
+        let rb: u64 = t * hcd
+        for i in 0..hcd { h_out[rb + i] = res[rb + i] }
+    }
+    let lastb: u64 = (nt - 1) * hcd
+    for i in 0..hcd { st.h_last[i] = res[lastb + i] }
+    let logits_out: Vec<f32> = if all_logits {
+        let mixed3_all: Vec<f32> = hc_head_mix_batch(m, cfg, res, nt, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight")
+        let la = Vec.filled<f32>(nt * cfg.n_vocab.to_u64(), 0.0)
+        lin_batch(m, "output.weight", mixed3_all, nt, mut la)
+        la
+    } else {
+        let mixed3: Vec<f32> = hc_head_mix(m, cfg, res[lastb .. lastb + hcd], "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight")
+        let l1 = Vec.filled<f32>(cfg.n_vocab.to_u64(), 0.0)
+        lin(m, "output.weight", mixed3, mut l1)
+        l1
+    }
+    st.prev_tok[0] = p1
+    st.prev_tok[1] = p2
+    st.pos = st.pos + nt
+    BatchVerify { logits: logits_out, h: h_out, nt: nt, qkv_ck: qkv_ck, beta_ck: beta_ck, g_ck: g_ck, raw_ck: raw_ck, ple_ck: ple_ck }
+}
+
+pub fn forward_batch_multi(m: Model4, mut st: State, tokens: [u32]) -> BatchLogits needs { Qk, std.tasks.Tasks } {
+    let r: BatchVerify = batch_core(m, mut st, tokens, false, true, true)
+    let BatchVerify { logits, h, nt: _, qkv_ck: _, beta_ck: _, g_ck: _, raw_ck: _, ple_ck: _ } = move r
+    BatchLogits { logits: logits, h: h }
+}
+
+pub fn forward_batch_h(m: Model4, mut st: State, tokens: [u32]) -> BatchLogits needs { Qk, std.tasks.Tasks } {
+    let r: BatchVerify = batch_core(m, mut st, tokens, false, false, true)
+    let BatchVerify { logits, h, nt: _, qkv_ck: _, beta_ck: _, g_ck: _, raw_ck: _, ple_ck: _ } = move r
+    BatchLogits { logits: logits, h: h }
+}
+
+pub fn forward_batch_logits(m: Model4, mut st: State, tokens: [u32]) -> Vec<f32> needs { Qk, std.tasks.Tasks } {
+    let bl: BatchLogits = forward_batch_multi(m, mut st, tokens)
+    bl.logits
+}
+
+pub fn forward_batch_verify(m: Model4, mut st: State, tokens: [u32]) -> BatchVerify needs { Qk, std.tasks.Tasks } {
+    batch_core(m, mut st, tokens, true, true, true)
+}
+
+pub fn trunk_rewind(m: Model4, cfg: HParams, mut st: State, snap: TrunkSnap, tokens: [u32], keep: u64, r: BatchVerify) needs { Qk, std.tasks.Tasks } {
+    let n_attn: u64 = cfg.n_attn_layers().to_u64()
+    let nkvh: u64 = cfg.n_head_kv.to_u64()
+    let hdim: u64 = cfg.n_embd_head_k.to_u64()
+    let kvlay: u64 = 2 * nkvh * hdim
+    let kv_stride: u64 = n_attn * kvlay
+    let idx_dim: u64 = cfg.indexer_head_size.to_u64()
+    let target_kv: u64 = snap.kv_len + keep * kv_stride
+    if st.kv.len() > target_kv {
+        st.kv = st.kv.slice(0, target_kv)
+    }
+    let target_pool: u64 = ((snap.pos + keep) / 4) * n_attn * idx_dim
+    if st.idx_pool.len() > target_pool {
+        st.idx_pool = st.idx_pool.slice(0, target_pool)
+    }
+    if m.gpu.on && snap.gpu_snap {
+        gpu_gdn_restore()
+    } else {
+        st.gdn_s = snap.gdn_s.slice(0, snap.gdn_s.len())
+    }
+    st.gdn_conv = snap.gdn_conv.slice(0, snap.gdn_conv.len())
+    st.idx_raw = snap.idx_raw.slice(0, snap.idx_raw.len())
+    for t in 0..keep {
+        let slot: u64 = (snap.pos + t) % 4
+        for ar in 0..n_attn {
+            let src: u64 = (t * n_attn + ar) * idx_dim
+            let dst: u64 = (slot * n_attn + ar) * idx_dim
+            for i in 0..idx_dim { st.idx_raw[dst + i] = r.raw_ck[src + i] }
+        }
+    }
+    let psz: u64 = cfg.n_ple_hist().to_u64()
+    if cfg.has_ple && r.ple_ck.len() > 0 {
+        let pb: u64 = (keep - 1) * psz
+        for i in 0..psz { st.ple_conv[i] = r.ple_ck[pb + i] }
+    }
+    let kd: u64 = cfg.n_key_dim().to_u64()
+    let vd: u64 = cfg.n_value_dim().to_u64()
+    let ch: u64 = cfg.n_conv_channels().to_u64()
+    let eps: f32 = cfg.f_norm_rms_eps
+    let hd: u64 = cfg.ssm_d_state.to_u64()
+    let nkh: u64 = cfg.ssm_n_group.to_u64()
+    let nvh: u64 = cfg.ssm_dt_rank.to_u64()
+    let ckconv: u32 = cfg.ssm_d_conv
+    let conv_sz: u64 = cfg.n_conv_state().to_u64()
+    let gs: u64 = cfg.n_gdn_state().to_u64()
+    let rows: u64 = (ckconv - 1).to_u64()
+    let conv_out = Vec.filled<f32>(ch, 0.0)
+    let qn = Vec.filled<f32>(kd, 0.0)
+    let kn = Vec.filled<f32>(kd, 0.0)
+    let beta = Vec.filled<f32>(nvh, 0.0)
+    let g = Vec.filled<f32>(nvh, 0.0)
+    let gdn_out = Vec.filled<f32>(vd, 0.0)
+    let delta = Vec.filled<f32>(hd, 0.0)
+    for il in 0..cfg.n_layer {
+        if cfg.is_recr(il) {
+            let ri: u64 = cfg.recr_index(il).to_u64()
+            let cwlen: u64 = ckconv.to_u64() * ch
+            let cwoff: u64 = il.to_u64() * cwlen
+            let coff: u64 = ri * conv_sz
+            let soff: u64 = ri * gs
+            for t in 0..keep {
+                let cb: u64 = (ri * r.nt + t) * ch
+                let qkvt: [f32] = r.qkv_ck[cb .. cb + ch]
+                let hist = st.gdn_conv.slice_mut(coff, coff + conv_sz)
+                if ckconv == 4u32 {
+                    let wt: [f32] = m.stat.ssm_conv_t[cwoff .. cwoff + cwlen]
+                    gdn_conv4_silu_hist(mut hist, qkvt, wt, ch, mut conv_out)
+                } else {
+                    let cw = Vec.filled<f32>(ckconv.to_u64() * ch, 0.0)
+                    load_vec(m.store, "blk.${il}.ssm_conv1d.weight", mut cw)
+                    ssm_conv1d_step(hist, qkvt, cw, cfg.n_conv_channels(), ckconv, mut conv_out)
+                    for i in 0..(rows - 1) * ch { hist[i] = hist[i + ch] }
+                    for c in 0..ch { hist[(rows - 1) * ch + c] = qkvt[c] }
+                    for i in 0..ch { conv_out[i] = silu(conv_out[i]) }
+                }
+                gdn_qk_l2norm(conv_out[0..kd], eps, nkh, hd, mut qn)
+                gdn_qk_l2norm(conv_out[kd..2u64 * kd], eps, nkh, hd, mut kn)
+                let vv: [f32] = conv_out[2u64 * kd .. 2u64 * kd + vd]
+                let bck: u64 = (ri * r.nt + t) * nvh
+                for h in 0..nvh {
+                    beta[h] = r.beta_ck[bck + h]
+                    g[h] = r.g_ck[bck + h]
+                }
+                let sl = st.gdn_s.slice_mut(soff, soff + gs)
+                let gpu_ok: bool = false
+                if m.gpu.on {
+                    let reset_g: bool = !snap.gpu_snap && t == 0u64
+                    if gpu_gdn(ri.to_u32(), qn, kn, vv, g, beta, mut sl, mut gdn_out, cfg.ssm_d_state, cfg.ssm_n_group, cfg.ssm_dt_rank, if reset_g { 1 } else { 0 }) {
+                        gpu_ok = true
+                    }
+                }
+                if !gpu_ok {
+                    gdn_step(qn, kn, vv, g, beta, mut sl, mut gdn_out, cfg.ssm_d_state, cfg.ssm_n_group, cfg.ssm_dt_rank, mut delta)
+                }
+            }
+            if m.gpu.on { gpu_gdn_hist_dirty(ri.to_u32()) }
+        }
+    }
+    st.pos = snap.pos + keep
+    let hcd: u64 = cfg.n_hc_dim().to_u64()
+    let hb: u64 = (keep - 1) * hcd
+    for i in 0..hcd { st.h_last[i] = r.h[hb + i] }
+    let a0: i64 = snap.prev0
+    let a1: i64 = snap.prev1
+    for t in 0..keep {
+        a1 = a0
+        a0 = tokens[t].to_u64().to_i64()
+    }
+    st.prev_tok[0] = a0
+    st.prev_tok[1] = a1
+}

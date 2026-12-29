@@ -1,0 +1,196 @@
+namespace qwen4blood
+
+priv fn hc_kernels_tests_model_dir() -> str needs { std.sys.Env } {
+    let home: str = std.os.env("HOME") ?? "."
+    let dir: str = std.os.env("Q4B_MODEL_DIR") ?? "$home/models/qwen4/UD-IQ4_XS"
+    if dir.is_empty() { "$home/models/qwen4/UD-IQ4_XS" } else { dir }
+}
+
+priv fn hc_max_diff(a: [f32], b: [f32]) -> f32 {
+    let mx: f32 = 0.0
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let d: f32 = (a[i] - b[i]).abs()
+        if d > mx { mx = d }
+    }
+    mx
+}
+
+priv fn hc_tget(m: Model, name: str) -> TensorRef {
+    let o: Option<TensorRef> = find(m, name)
+    let d: TensorRef = TensorRef { shard: 0, offset: 0, size: 0, kind: Kind.F32, ne0: 1, ne1: 1, ne2: 1, ne3: 1 }
+    o ?? d
+}
+
+priv fn hc_lin_f32_ref(m: Model4, name: str, x: [f32], mut y: [f32]) {
+    let t: TensorRef = tget(m.store, name)
+    let tb: [u8] = tensor_bytes(m.store, t)
+    let rb: u64 = row_bytes(t)
+    let kn: u64 = x.len()
+    let buf = Vec.filled<f32>(kn, 0.0)
+    for r in 0..y.len() {
+        let off: u64 = r * rb
+        let row: [u8] = tb[off..off + rb]
+        let _ = dequant_row(t.kind, row, mut buf)
+        let s: f32 = 0.0
+        for i in 0..kn { s += buf[i] * x[i] }
+        y[r] = s
+    }
+}
+
+test "hc fused gpu matches gemv path" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = hc_kernels_tests_model_dir()
+        if std.sys.Fs.exists(dir)? {
+            let budget: u64 = 6144u64 * 1048576u64
+            if gpu_free_vram() > budget {
+                let m: Model4 = load(dir)?
+                let used: u64 = gpu_enable(mut m, budget)
+                assert m.gpu.on
+                assert used == 6068097024u64
+                let cfg: HParams = m.cfg
+                let ne: u64 = cfg.n_embd.to_u64()
+                let hcu: u64 = cfg.hc.to_u64()
+                let hcd: u64 = cfg.n_hc_dim().to_u64()
+                let eps: f32 = cfg.f_norm_rms_eps
+                let inv_hc: f32 = 1.0 / hcu.to_f32()
+                let res = Vec.filled<f32>(hcd, 0.0)
+                for i in 0..hcd {
+                    res[i] = ((i % 41u64).to_f32() - 20.0) * 0.013
+                }
+                let ils: [u32; 3] = [0u32, 19u32, 39u32]
+                for il in ils {
+                    let goff: u64 = il.to_u64() * hcd
+                    let gamma: [f32] = m.stat.hc_attn_norm[goff .. goff + hcd]
+                    let dname: str = "blk.${il}.hc_attn_down_inject.weight"
+                    let uname: str = "blk.${il}.hc_attn_up.weight"
+                    let dn: u64 = 260u64
+                    let kn: u64 = 256u64
+                    let td: TensorRef = hc_tget(m.store, dname)
+                    let tu: TensorRef = hc_tget(m.store, uname)
+                    dn = td.ne1
+                    kn = tu.ne0
+                    let xn = Vec.filled<f32>(hcd, 0.0)
+                    group_norm_gamma(res, gamma, ne, hcu, eps, mut xn)
+                    let r_all = Vec.filled<f32>(dn, 0.0)
+                    hc_lin_f32_ref(m, dname, xn, mut r_all)
+                    let lo = Vec.filled<f32>(kn, 0.0)
+                    for i in 0..kn {
+                        lo[i] = silu(r_all[i] * inv_hc)
+                    }
+                    let gate = Vec.filled<f32>(hcd, 0.0)
+                    hc_lin_f32_ref(m, uname, lo, mut gate)
+                    let mixed_ref = Vec.filled<f32>(ne, 0.0)
+                    for e in 0..ne {
+                        let acc: f32 = 0.0
+                        for s in 0..hcu {
+                            let idx: u64 = s * ne + e
+                            acc += xn[idx] * sigmoid(gate[idx])
+                        }
+                        mixed_ref[e] = acc * inv_hc
+                    }
+                    let inj_ref = Vec.filled<f32>(hcu, 0.0)
+                    for s in 0..hcu {
+                        inj_ref[s] = r_all[kn + s] * inv_hc
+                    }
+                    let (gm, gi) = hc_mix_layer(m, cfg, res, il, false)
+                    let dm: f32 = hc_max_diff(mixed_ref.view_of(), gm.view_of())
+                    let di: f32 = hc_max_diff(inj_ref.view_of(), gi.view_of())
+                    assert dm < 1.0e-4
+                    assert di < 1.0e-4
+                }
+                let nt: u64 = 8
+                let res_b = Vec.filled<f32>(nt * hcd, 0.0)
+                for t in 0..nt {
+                    for i in 0..hcd {
+                        res_b[t * hcd + i] = ((i % 37u64).to_f32() - 18.0) * 0.011 + (t.to_f32() * 0.003)
+                    }
+                }
+                let gamma_b: [f32] = m.stat.hc_attn_norm[0 .. hcd]
+                let dname_b: str = "blk.0.hc_attn_down_inject.weight"
+                let uname_b: str = "blk.0.hc_attn_up.weight"
+                let td_b: TensorRef = hc_tget(m.store, dname_b)
+                let tu_b: TensorRef = hc_tget(m.store, uname_b)
+                let dn_b: u64 = td_b.ne1
+                let kn_b: u64 = tu_b.ne0
+                let mixed = Vec.filled<f32>(nt * ne, 0.0)
+                let inject = Vec.filled<f32>(nt * hcu, 0.0)
+                let hd: u64 = 0u64
+                let hu: u64 = 0u64
+                if m.gpu.ptrs.lookup(dname_b) is .Some(v) { hd = v }
+                if m.gpu.ptrs.lookup(uname_b) is .Some(v) { hu = v }
+                assert hd != 0u64
+                assert hu != 0u64
+                assert gpu_hc_mix_batch(kind_ty(td_b.kind), hd, td_b.ne0, td_b.ne1, kind_ty(tu_b.kind), hu, tu_b.ne0, tu_b.ne1, gamma_b, res_b.view_of(), 0u32, ne, hcu, eps, inv_hc, mut mixed, mut inject, nt, true)
+                let xn_b = Vec.filled<f32>(hcd, 0.0)
+                let r_all_b = Vec.filled<f32>(dn_b, 0.0)
+                let lo_b = Vec.filled<f32>(kn_b, 0.0)
+                let gate_b = Vec.filled<f32>(hcd, 0.0)
+                let mm = Vec.filled<f32>(ne, 0.0)
+                let mx_m: f32 = 0.0
+                let mx_i: f32 = 0.0
+                for t in 0..nt {
+                    group_norm_gamma(res_b[t * hcd .. t * hcd + hcd], gamma_b, ne, hcu, eps, mut xn_b)
+                    hc_lin_f32_ref(m, dname_b, xn_b, mut r_all_b)
+                    for i in 0..kn_b { lo_b[i] = silu(r_all_b[i] * inv_hc) }
+                    hc_lin_f32_ref(m, uname_b, lo_b, mut gate_b)
+                    for e in 0..ne {
+                        let acc: f32 = 0.0
+                        for s in 0..hcu {
+                            let idx: u64 = s * ne + e
+                            acc += xn_b[idx] * sigmoid(gate_b[idx])
+                        }
+                        mm[e] = acc * inv_hc
+                    }
+                    for e in 0..ne {
+                        let d: f32 = (mm[e] - mixed[t * ne + e]).abs()
+                        if d > mx_m { mx_m = d }
+                    }
+                    for s in 0..hcu {
+                        let d: f32 = (r_all_b[kn_b + s] * inv_hc - inject[t * hcu + s]).abs()
+                        if d > mx_i { mx_i = d }
+                    }
+                }
+                assert mx_m < 1.0e-4
+                assert mx_i < 1.0e-4
+                let nh: u64 = 3
+                let ghead: [f32] = m.stat.out_hc_norm.view_of()
+                let hd2: u64 = 0u64
+                let hu2: u64 = 0u64
+                if m.gpu.ptrs.lookup("output_hc_down.weight") is .Some(v) { hd2 = v }
+                if m.gpu.ptrs.lookup("output_hc_up.weight") is .Some(v) { hu2 = v }
+                assert hd2 != 0u64
+                assert hu2 != 0u64
+                let tdh: TensorRef = hc_tget(m.store, "output_hc_down.weight")
+                let tuh: TensorRef = hc_tget(m.store, "output_hc_up.weight")
+                let mh = Vec.filled<f32>(nh * ne, 0.0)
+                let noinj: Vec<f32> = Vec.new()
+                assert gpu_hc_mix_batch(kind_ty(tdh.kind), hd2, tdh.ne0, tdh.ne1, kind_ty(tuh.kind), hu2, tuh.ne0, tuh.ne1, ghead, res_b.view_of(), 80u32, ne, hcu, eps, inv_hc, mut mh, mut noinj, nh, false)
+                for t in 0..nh {
+                    group_norm_gamma(res_b[t * hcd .. t * hcd + hcd], ghead, ne, hcu, eps, mut xn_b)
+                    hc_lin_f32_ref(m, "output_hc_down.weight", xn_b, mut lo_b)
+                    for i in 0..kn_b { lo_b[i] = silu(lo_b[i] * inv_hc) }
+                    hc_lin_f32_ref(m, "output_hc_up.weight", lo_b, mut gate_b)
+                    for e in 0..ne {
+                        let acc: f32 = 0.0
+                        for s in 0..hcu {
+                            let idx: u64 = s * ne + e
+                            acc += xn_b[idx] * sigmoid(gate_b[idx])
+                        }
+                        mm[e] = acc * inv_hc
+                    }
+                    let hmm = hc_head_mix(m, cfg, res_b[t * hcd .. t * hcd + hcd], "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight")
+                    for e in 0..ne {
+                        let d: f32 = (mm[e] - mh[t * ne + e]).abs()
+                        assert d < 1.0e-4
+                        let d2: f32 = (mm[e] - hmm[e]).abs()
+                        assert d2 < 1.0e-4
+                    }
+                }
+                let Model4 { store: store, cfg: _, gpu: _, stat: _ } = move m
+                close(move store)
+                gpu_shutdown()
+            }
+        }
+    }
+}

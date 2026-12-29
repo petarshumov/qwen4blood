@@ -1,0 +1,25 @@
+target/
+.blood/
+*.o
+*.so
+*.a
+
+# built binaries
+engine/qwen4blood
+engine/qwen4blood-native
+engine/qwen4blood-prof
+qwen4blood
+qwen4blood-native
+cuda/test_kernels
+cuda/test_phase2
+cuda/test_dp4a
+
+# models and scratch
+*.gguf
+!engine/testdata/**/*.gguf
+*.log
+
+# python / editor junk
+*.pyc
+__pycache__/
+.DS_Store

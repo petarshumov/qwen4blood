@@ -1,0 +1,1789 @@
+namespace qwen4blood
+
+pub const QK_K: u64 = 256
+pub const QK8_0: u64 = 32
+pub const QK4_NL: u64 = 32
+pub const BLOCK_Q4_K: u64 = 144
+pub const BLOCK_Q5_K: u64 = 176
+pub const BLOCK_Q6_K: u64 = 210
+pub const BLOCK_Q8_0: u64 = 34
+pub const BLOCK_IQ4_XS: u64 = 136
+pub const BLOCK_IQ4_NL: u64 = 18
+pub const IQ4_NL_ROW_ELEMS: u64 = 128
+pub const IQ4_NL_ROW_BYTES: u64 = 72
+
+pub const GGML_Q8_0: u32 = 8
+pub const GGML_Q4_K: u32 = 12
+pub const GGML_Q5_K: u32 = 13
+pub const GGML_Q6_K: u32 = 14
+pub const GGML_IQ4_NL: u32 = 20
+pub const GGML_IQ4_XS: u32 = 23
+
+pub struct Act {
+    pub d: Vec<f32>,
+    pub bsum32: Vec<f32>,
+    pub bsi: Vec<i16>,
+    pub bsum16: Vec<f32>,
+    pub qs: Vec<i8>,
+    pub qs_iq: Vec<i8>,
+}
+
+pub struct ActMul {
+    pub n: u64,
+    pub nb: u64,
+    pub d: Vec<f32>,
+    pub bsum32: Vec<f32>,
+    pub bsi: Vec<i16>,
+    pub bsum16: Vec<f32>,
+    pub qs: Vec<i8>,
+    pub qs_iq: Vec<i8>,
+}
+
+pub fn act_blocks(a: Act) -> u64 {
+    a.d.len()
+}
+
+pub fn quantize_act(x: [f32]) -> Act {
+    let nb = x.len() / QK_K
+    let ds = Vec.with_capacity<f32>(nb)
+    let bs = Vec.with_capacity<f32>(nb * 8u64)
+    let bi = Vec.with_capacity<i16>(nb * 16u64)
+    let b16 = Vec.with_capacity<f32>(nb * 16u64)
+    let qs = Vec.with_capacity<i8>(nb * QK_K)
+    let qsi = Vec.with_capacity<i8>(nb * QK_K)
+    let act = Act { d: ds, bsum32: bs, bsi: bi, bsum16: b16, qs: qs, qs_iq: qsi }
+    quantize_act_into(x, mut act)
+    act
+}
+
+pub fn quantize_act_into(x: [f32], mut act: Act) {
+    act.d.clear()
+    act.bsum32.clear()
+    act.bsi.clear()
+    act.bsum16.clear()
+    act.qs.clear()
+    act.qs_iq.clear()
+    let nb = x.len() / QK_K
+    for b in 0..nb {
+        let base = b * QK_K
+        let amax: f32 = 0.0
+        let maxv: f32 = 0.0
+        for j in 0..QK_K {
+            let v = x[base + j]
+            let ax = std.f32.abs(v)
+            if ax > amax {
+                amax = ax
+                maxv = v
+            }
+        }
+        if amax == 0.0 {
+            act.d.push(0.0)
+            for j in 0..QK_K {
+                act.qs.push(0)
+                act.qs_iq.push(0)
+            }
+            for j in 0..8u64 {
+                act.bsum32.push(0.0)
+            }
+            for j in 0..16u64 {
+                act.bsi.push(0)
+                act.bsum16.push(0.0)
+            }
+            continue
+        }
+        let iscale = -127.0 / maxv
+        act.d.push(1.0 / iscale)
+        for j in 0..QK_K {
+            let v = std.f32.round_ties_even(iscale * x[base + j]).to_i32()
+            let q = if v > 127 { 127 } else { v }
+            act.qs.push(q.to_i8())
+        }
+        for j in 0..8u64 {
+            let h0: i32 = 0
+            let h1: i32 = 0
+            for l in 0..16u64 {
+                h0 += act.qs[base + j * 32u64 + l].to_i32()
+            }
+            for l in 16..32u64 {
+                h1 += act.qs[base + j * 32u64 + l].to_i32()
+            }
+            let s = h0 + h1
+            act.bsum32.push(s.to_f32())
+            act.bsi.push(s.to_i16())
+            act.bsum16.push(h0.to_f32())
+            act.bsum16.push(h1.to_f32())
+        }
+        for j in 0..8u64 {
+            act.bsi.push(0)
+        }
+        for g in 0..4u64 {
+            for e in 0..16u64 {
+                act.qs_iq.push(act.qs[base + g * 64u64 + e])
+            }
+            for e in 0..16u64 {
+                act.qs_iq.push(act.qs[base + g * 64u64 + 32u64 + e])
+            }
+            for e in 0..16u64 {
+                act.qs_iq.push(act.qs[base + g * 64u64 + 16u64 + e])
+            }
+            for e in 0..16u64 {
+                act.qs_iq.push(act.qs[base + g * 64u64 + 48u64 + e])
+            }
+        }
+    }
+}
+
+@inline(always) pub fn dot_f32_row(row: [u8], x: [f32]) -> f32 {
+    let n: u64 = x.len()
+    let acc0 = zero_f32x8()
+    let acc1 = zero_f32x8()
+    let i: u64 = 0
+    while i + 16u64 <= n {
+        let w0 = std.simd.f32x8.load(row, i * 4u64)
+        let w1 = std.simd.f32x8.load(row, (i + 8u64) * 4u64)
+        let x0 = std.simd.f32x8.load_slice(x, i)
+        let x1 = std.simd.f32x8.load_slice(x, i + 8u64)
+        acc0 = std.simd.f32x8.fma(w0, x0, acc0)
+        acc1 = std.simd.f32x8.fma(w1, x1, acc1)
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        let w0 = std.simd.f32x8.load(row, i * 4u64)
+        let x0 = std.simd.f32x8.load_slice(x, i)
+        acc0 = std.simd.f32x8.fma(w0, x0, acc0)
+        i += 8u64
+    }
+    let s: f32 = std.simd.f32x8.reduce_add((acc0 + acc1))
+    let t: f32 = s
+    while i < n {
+        t += std.f32.from_bits(std.bytes.load_u32_le(row, i * 4u64)) * x[i]
+        i += 1u64
+    }
+    t
+}
+
+pub fn matvec_f32(w: [u8], nrows: u64, x: [f32], mut y: [f32]) -> bool {
+    let kn: u64 = x.len()
+    if kn == 0u64 || kn % 8u64 != 0u64 {
+        return false
+    }
+    if y.len() < nrows {
+        return false
+    }
+    let rb: u64 = kn * 4u64
+    if w.len() < nrows * rb {
+        return false
+    }
+    for n in 0..nrows {
+        y[n] = dot_f32_row(w[n * rb .. n * rb + rb], x)
+    }
+    true
+}
+
+pub fn act_mul_new(n: u64, k: u64) -> ActMul {
+    let nb: u64 = k / QK_K
+    ActMul {
+        n: n,
+        nb: nb,
+        d: Vec.filled<f32>(n * nb, 0.0),
+        bsum32: Vec.filled<f32>(n * nb * 8u64, 0.0),
+        bsi: Vec.filled<i16>(n * nb * 16u64, 0),
+        bsum16: Vec.filled<f32>(n * nb * 16u64, 0.0),
+        qs: Vec.filled<i8>(n * nb * QK_K, 0),
+        qs_iq: Vec.filled<i8>(n * nb * QK_K, 0),
+    }
+}
+
+pub fn quantize_act_mul(x: [f32], n: u64) -> ActMul {
+    if n == 0u64 {
+        return act_mul_new(0u64, 0u64)
+    }
+    let k: u64 = x.len() / n
+    let acts: ActMul = act_mul_new(n, k)
+    for t in 0..n {
+        act_mul_set(x[t * k .. (t + 1) * k], t, mut acts)
+    }
+    acts
+}
+
+pub fn act_mul_set(x: [f32], slot: u64, mut acts: ActMul) {
+    let nb: u64 = acts.nb
+    let sbase: u64 = slot * nb
+    let qbase0: u64 = sbase * QK_K
+    let b32base0: u64 = sbase * 8u64
+    let b16base0: u64 = sbase * 16u64
+    for b in 0..nb {
+        let base: u64 = b * QK_K
+        let amax: f32 = 0.0
+        let maxv: f32 = 0.0
+        for j in 0..QK_K {
+            let v = x[base + j]
+            let ax = std.f32.abs(v)
+            if ax > amax {
+                amax = ax
+                maxv = v
+            }
+        }
+        let db: u64 = sbase + b
+        let qb: u64 = qbase0 + base
+        let b32: u64 = b32base0 + b * 8u64
+        let b16: u64 = b16base0 + b * 16u64
+        if amax == 0.0 {
+            acts.d[db] = 0.0
+            for j in 0..QK_K {
+                acts.qs[qb + j] = 0
+                acts.qs_iq[qb + j] = 0
+            }
+            for j in 0..8u64 {
+                acts.bsum32[b32 + j] = 0.0
+            }
+            for j in 0..16u64 {
+                acts.bsi[b16 + j] = 0
+                acts.bsum16[b16 + j] = 0.0
+            }
+            continue
+        }
+        let iscale = -127.0 / maxv
+        acts.d[db] = 1.0 / iscale
+        for j in 0..QK_K {
+            let v = std.f32.round_ties_even(iscale * x[base + j]).to_i32()
+            let q = if v > 127 { 127 } else { v }
+            acts.qs[qb + j] = q.to_i8()
+        }
+        for j in 0..8u64 {
+            let h0: i32 = 0
+            let h1: i32 = 0
+            for l in 0..16u64 {
+                h0 += acts.qs[qb + j * 32u64 + l].to_i32()
+            }
+            for l in 16..32u64 {
+                h1 += acts.qs[qb + j * 32u64 + l].to_i32()
+            }
+            let s = h0 + h1
+            acts.bsum32[b32 + j] = s.to_f32()
+            acts.bsi[b16 + j] = s.to_i16()
+            acts.bsum16[b16 + j * 2u64] = h0.to_f32()
+            acts.bsum16[b16 + j * 2u64 + 1u64] = h1.to_f32()
+        }
+        for j in 0..8u64 {
+            acts.bsi[b16 + 8u64 + j] = 0
+        }
+        for g in 0..4u64 {
+            let ig: u64 = qb + g * 64u64
+            let o: u64 = qb + g * 64u64
+            for e in 0..16u64 {
+                acts.qs_iq[o + e] = acts.qs[ig + e]
+            }
+            for e in 0..16u64 {
+                acts.qs_iq[o + 16u64 + e] = acts.qs[ig + 32u64 + e]
+            }
+            for e in 0..16u64 {
+                acts.qs_iq[o + 32u64 + e] = acts.qs[ig + 16u64 + e]
+            }
+            for e in 0..16u64 {
+                acts.qs_iq[o + 48u64 + e] = acts.qs[ig + 48u64 + e]
+            }
+        }
+    }
+}
+
+@inline(always)
+fn f16_at(bytes: [u8], at: u64) -> f32 {
+    let bits = bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8)
+    std.f16.from_bits(bits).to_f32()
+}
+
+@inline(always)
+fn nib_mask() -> simd<u8, 32> {
+    std.simd.u8x32.splat(15u8)
+}
+
+@inline(always)
+fn sign_flip() -> simd<u8, 32> {
+    std.simd.u8x32.splat(128u8)
+}
+
+@inline(always)
+fn zero_i32x8() -> simd<i32, 8> {
+    std.simd.i32x8.splat(0)
+}
+
+@inline(always)
+fn zero_f32x8() -> simd<f32, 8> {
+    std.simd.f32x8.splat(0.0)
+}
+
+fn iq4_vals() -> [i8; 16] {
+    let a: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+    a
+}
+
+fn iq4_tbl_biased() -> simd<u8, 32> {
+    let v = iq4_vals()
+    let arr: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32u64 {
+        arr[i] = (v[i % 16u64].to_i16() + 128).to_u8()
+        i += 1u64
+    }
+    std.simd.u8x32.from_array(arr)
+}
+
+@inline(always)
+fn scale_min_k4(j: u64, row: [u8], soff: u64) -> (u32, u32) {
+    if j < 4u64 {
+        let d = (row[soff + j] & 63u8).to_u32()
+        let m = (row[soff + j + 4u64] & 63u8).to_u32()
+        (d, m)
+    } else {
+        let d = (row[soff + j + 4u64] & 15u8).to_u32() | ((row[soff + j - 4u64] >> 6u8).to_u32() << 4u32)
+        let m = (row[soff + j + 4u64] >> 4u8).to_u32() | ((row[soff + j] >> 6u8).to_u32() << 4u32)
+        (d, m)
+    }
+}
+
+@inline(always)
+fn hsum_scale(accf: simd<f32, 8>, bias: f32) -> f32 {
+    std.simd.f32x8.reduce_add(accf) - bias
+}
+
+@inline(always)
+fn k4_scale_bytes(blk: [u8]) -> (simd<u8, 16>, simd<u8, 16>) {
+    let v = std.simd.u8x16.load(blk, 4u64)
+    let ia: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ib: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ic: [u8; 16] = [4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0]
+    let id: [u8; 16] = [0, 0, 0, 0, 8, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ie: [u8; 16] = [0, 0, 0, 0, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ma: [u8; 16] = [63, 63, 63, 63, 15, 15, 15, 15, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mb: [u8; 16] = [0, 0, 0, 0, 48, 48, 48, 48, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mc: [u8; 16] = [63, 63, 63, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let md: [u8; 16] = [0, 0, 0, 0, 15, 15, 15, 15, 0, 0, 0, 0, 0, 0, 0, 0]
+    let pa = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(ia))
+    let pb = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(ib))
+    let pc = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(ic))
+    let pd = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(id))
+    let pe = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(ie))
+    let sc = (pa & std.simd.u8x16.from_array(ma)) | ((pb >> 2u8) & std.simd.u8x16.from_array(mb))
+    let mn = (pc & std.simd.u8x16.from_array(mc)) | ((pd >> 4u8) & std.simd.u8x16.from_array(md)) | ((pe >> 2u8) & std.simd.u8x16.from_array(mb))
+    (sc, mn)
+}
+
+@inline(always) pub fn dot_q4_k_act(row: [u8], act: Act) -> f32 {
+    let nb = act.d.len()
+    let acc0 = zero_f32x8()
+    let acc1 = zero_f32x8()
+    let mins = zero_f32x8()
+    let mask = nib_mask()
+    for b in 0..nb {
+        let boff = b * BLOCK_Q4_K
+        let blk: [u8] = row[boff .. boff + BLOCK_Q4_K]
+        let abase = b * QK_K
+        let aq: [i8] = act.qs[abase .. abase + QK_K]
+        let bbase = b * 16u64
+        let bsv: [i16] = act.bsi[bbase .. bbase + 16u64]
+        let ad = act.d[b]
+        let wd = f16_at(blk, 0u64) * ad
+        let wdmin = f16_at(blk, 2u64) * ad
+        let (scb, mnb) = k4_scale_bytes(blk)
+        let m16 = std.simd.i16x16.widen_u8(mnb)
+        let bs16 = std.simd.i16x16.load_slice(bsv, 0u64)
+        let prod = std.simd.i16x16.madd(m16, bs16)
+        mins = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod), std.simd.f32x8.splat(wdmin), mins)
+        for g in 0..4u64 {
+            let raw = std.simd.u8x32.load(blk, 16u64 + g * 32u64)
+            let qlo = raw & mask
+            let qhi = raw >> 4
+            let a0 = std.simd.i8x32.load_slice(aq, g * 64u64)
+            let a1 = std.simd.i8x32.load_slice(aq, g * 64u64 + 32u64)
+            let z = zero_i32x8()
+            let d0 = std.simd.u8x32.usdot(z, qlo, a0)
+            let d1 = std.simd.u8x32.usdot(z, qhi, a1)
+            let s0 = std.simd.f32x8.splat(wd * scb.lane(g * 2u64).to_f32())
+            let s1 = std.simd.f32x8.splat(wd * scb.lane(g * 2u64 + 1u64).to_f32())
+            acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d0), s0, acc0)
+            acc1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d1), s1, acc1)
+        }
+    }
+    std.simd.f32x8.reduce_add(((acc0 + acc1) - mins))
+}
+
+@inline(always)
+pub fn dot_q4_k_act2(row: [u8], acts: ActMul, v0: u64, v1: u64) -> (f32, f32) {
+    let nb = acts.nb
+    let o0 = v0 * nb
+    let o1 = v1 * nb
+    let acc0a = zero_f32x8()
+    let acc1a = zero_f32x8()
+    let minsa = zero_f32x8()
+    let acc0b = zero_f32x8()
+    let acc1b = zero_f32x8()
+    let minsb = zero_f32x8()
+    let mask = nib_mask()
+    for b in 0..nb {
+        let boff = b * BLOCK_Q4_K
+        let blk: [u8] = row[boff .. boff + BLOCK_Q4_K]
+        let ib0 = o0 + b
+        let ib1 = o1 + b
+        let ad0 = acts.d[ib0]
+        let ad1 = acts.d[ib1]
+        let wd0 = f16_at(blk, 0u64) * ad0
+        let wdmin0 = f16_at(blk, 2u64) * ad0
+        let wd1 = f16_at(blk, 0u64) * ad1
+        let wdmin1 = f16_at(blk, 2u64) * ad1
+        let (scb, mnb) = k4_scale_bytes(blk)
+        let m16 = std.simd.i16x16.widen_u8(mnb)
+        let bb0 = ib0 * 16u64
+        let bsv0: [i16] = acts.bsi[bb0 .. bb0 + 16u64]
+        let bb1 = ib1 * 16u64
+        let bsv1: [i16] = acts.bsi[bb1 .. bb1 + 16u64]
+        let prod0 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv0, 0u64))
+        minsa = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod0), std.simd.f32x8.splat(wdmin0), minsa)
+        let prod1 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv1, 0u64))
+        minsb = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod1), std.simd.f32x8.splat(wdmin1), minsb)
+        let qb0 = ib0 * QK_K
+        let aq0: [i8] = acts.qs[qb0 .. qb0 + QK_K]
+        let qb1 = ib1 * QK_K
+        let aq1: [i8] = acts.qs[qb1 .. qb1 + QK_K]
+        for g in 0..4u64 {
+            let raw = std.simd.u8x32.load(blk, 16u64 + g * 32u64)
+            let qlo = raw & mask
+            let qhi = raw >> 4
+            let a00 = std.simd.i8x32.load_slice(aq0, g * 64u64)
+            let a01 = std.simd.i8x32.load_slice(aq0, g * 64u64 + 32u64)
+            let a10 = std.simd.i8x32.load_slice(aq1, g * 64u64)
+            let a11 = std.simd.i8x32.load_slice(aq1, g * 64u64 + 32u64)
+            let z = zero_i32x8()
+            let d00 = std.simd.u8x32.usdot(z, qlo, a00)
+            let d01 = std.simd.u8x32.usdot(z, qhi, a01)
+            let d10 = std.simd.u8x32.usdot(z, qlo, a10)
+            let d11 = std.simd.u8x32.usdot(z, qhi, a11)
+            let sc0 = scb.lane(g * 2u64).to_f32()
+            let sc1 = scb.lane(g * 2u64 + 1u64).to_f32()
+            let s0a = std.simd.f32x8.splat(wd0 * sc0)
+            let s1a = std.simd.f32x8.splat(wd0 * sc1)
+            let s0b = std.simd.f32x8.splat(wd1 * sc0)
+            let s1b = std.simd.f32x8.splat(wd1 * sc1)
+            acc0a = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d00), s0a, acc0a)
+            acc1a = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d01), s1a, acc1a)
+            acc0b = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d10), s0b, acc0b)
+            acc1b = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d11), s1b, acc1b)
+        }
+    }
+    let r0 = std.simd.f32x8.reduce_add(((acc0a + acc1a) - minsa))
+    let r1 = std.simd.f32x8.reduce_add(((acc0b + acc1b) - minsb))
+    (r0, r1)
+}
+
+@inline(always)
+pub fn dot_q4_k_act4(row: [u8], acts: ActMul, v0: u64, v1: u64, v2: u64, v3: u64) -> (f32, f32, f32, f32) {
+    let nb = acts.nb
+    let o0 = v0 * nb
+    let o1 = v1 * nb
+    let o2 = v2 * nb
+    let o3 = v3 * nb
+    let acc0_0 = zero_f32x8()
+    let acc1_0 = zero_f32x8()
+    let mins0 = zero_f32x8()
+    let acc0_1 = zero_f32x8()
+    let acc1_1 = zero_f32x8()
+    let mins1 = zero_f32x8()
+    let acc0_2 = zero_f32x8()
+    let acc1_2 = zero_f32x8()
+    let mins2 = zero_f32x8()
+    let acc0_3 = zero_f32x8()
+    let acc1_3 = zero_f32x8()
+    let mins3 = zero_f32x8()
+    let mask = nib_mask()
+    for b in 0..nb {
+        let boff = b * BLOCK_Q4_K
+        let blk: [u8] = row[boff .. boff + BLOCK_Q4_K]
+        let ib0 = o0 + b
+        let ib1 = o1 + b
+        let ib2 = o2 + b
+        let ib3 = o3 + b
+        let ad0 = acts.d[ib0]
+        let ad1 = acts.d[ib1]
+        let ad2 = acts.d[ib2]
+        let ad3 = acts.d[ib3]
+        let wd0 = f16_at(blk, 0u64) * ad0
+        let wdmin0 = f16_at(blk, 2u64) * ad0
+        let wd1 = f16_at(blk, 0u64) * ad1
+        let wdmin1 = f16_at(blk, 2u64) * ad1
+        let wd2 = f16_at(blk, 0u64) * ad2
+        let wdmin2 = f16_at(blk, 2u64) * ad2
+        let wd3 = f16_at(blk, 0u64) * ad3
+        let wdmin3 = f16_at(blk, 2u64) * ad3
+        let (scb, mnb) = k4_scale_bytes(blk)
+        let m16 = std.simd.i16x16.widen_u8(mnb)
+        let bb0 = ib0 * 16u64
+        let bsv0: [i16] = acts.bsi[bb0 .. bb0 + 16u64]
+        let bb1 = ib1 * 16u64
+        let bsv1: [i16] = acts.bsi[bb1 .. bb1 + 16u64]
+        let bb2 = ib2 * 16u64
+        let bsv2: [i16] = acts.bsi[bb2 .. bb2 + 16u64]
+        let bb3 = ib3 * 16u64
+        let bsv3: [i16] = acts.bsi[bb3 .. bb3 + 16u64]
+        let prod0 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv0, 0u64))
+        mins0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod0), std.simd.f32x8.splat(wdmin0), mins0)
+        let prod1 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv1, 0u64))
+        mins1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod1), std.simd.f32x8.splat(wdmin1), mins1)
+        let prod2 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv2, 0u64))
+        mins2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod2), std.simd.f32x8.splat(wdmin2), mins2)
+        let prod3 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv3, 0u64))
+        mins3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod3), std.simd.f32x8.splat(wdmin3), mins3)
+        let qb0 = ib0 * QK_K
+        let aq0: [i8] = acts.qs[qb0 .. qb0 + QK_K]
+        let qb1 = ib1 * QK_K
+        let aq1: [i8] = acts.qs[qb1 .. qb1 + QK_K]
+        let qb2 = ib2 * QK_K
+        let aq2: [i8] = acts.qs[qb2 .. qb2 + QK_K]
+        let qb3 = ib3 * QK_K
+        let aq3: [i8] = acts.qs[qb3 .. qb3 + QK_K]
+        for g in 0..4u64 {
+            let raw = std.simd.u8x32.load(blk, 16u64 + g * 32u64)
+            let qlo = raw & mask
+            let qhi = raw >> 4
+            let a00 = std.simd.i8x32.load_slice(aq0, g * 64u64)
+            let a01 = std.simd.i8x32.load_slice(aq0, g * 64u64 + 32u64)
+            let a10 = std.simd.i8x32.load_slice(aq1, g * 64u64)
+            let a11 = std.simd.i8x32.load_slice(aq1, g * 64u64 + 32u64)
+            let a20 = std.simd.i8x32.load_slice(aq2, g * 64u64)
+            let a21 = std.simd.i8x32.load_slice(aq2, g * 64u64 + 32u64)
+            let a30 = std.simd.i8x32.load_slice(aq3, g * 64u64)
+            let a31 = std.simd.i8x32.load_slice(aq3, g * 64u64 + 32u64)
+            let z = zero_i32x8()
+            let d00 = std.simd.u8x32.usdot(z, qlo, a00)
+            let d01 = std.simd.u8x32.usdot(z, qhi, a01)
+            let d10 = std.simd.u8x32.usdot(z, qlo, a10)
+            let d11 = std.simd.u8x32.usdot(z, qhi, a11)
+            let d20 = std.simd.u8x32.usdot(z, qlo, a20)
+            let d21 = std.simd.u8x32.usdot(z, qhi, a21)
+            let d30 = std.simd.u8x32.usdot(z, qlo, a30)
+            let d31 = std.simd.u8x32.usdot(z, qhi, a31)
+            let sc0 = scb.lane(g * 2u64).to_f32()
+            let sc1 = scb.lane(g * 2u64 + 1u64).to_f32()
+            let s0_0 = std.simd.f32x8.splat(wd0 * sc0)
+            let s1_0 = std.simd.f32x8.splat(wd0 * sc1)
+            let s0_1 = std.simd.f32x8.splat(wd1 * sc0)
+            let s1_1 = std.simd.f32x8.splat(wd1 * sc1)
+            let s0_2 = std.simd.f32x8.splat(wd2 * sc0)
+            let s1_2 = std.simd.f32x8.splat(wd2 * sc1)
+            let s0_3 = std.simd.f32x8.splat(wd3 * sc0)
+            let s1_3 = std.simd.f32x8.splat(wd3 * sc1)
+            acc0_0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d00), s0_0, acc0_0)
+            acc1_0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d01), s1_0, acc1_0)
+            acc0_1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d10), s0_1, acc0_1)
+            acc1_1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d11), s1_1, acc1_1)
+            acc0_2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d20), s0_2, acc0_2)
+            acc1_2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d21), s1_2, acc1_2)
+            acc0_3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d30), s0_3, acc0_3)
+            acc1_3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d31), s1_3, acc1_3)
+        }
+    }
+    let r0 = std.simd.f32x8.reduce_add(((acc0_0 + acc1_0) - mins0))
+    let r1 = std.simd.f32x8.reduce_add(((acc0_1 + acc1_1) - mins1))
+    let r2 = std.simd.f32x8.reduce_add(((acc0_2 + acc1_2) - mins2))
+    let r3 = std.simd.f32x8.reduce_add(((acc0_3 + acc1_3) - mins3))
+    (r0, r1, r2, r3)
+}
+
+@inline(always)
+pub fn dot_q4_k_act8(row: [u8], acts: ActMul, v0: u64, v1: u64, v2: u64, v3: u64, v4: u64, v5: u64, v6: u64, v7: u64) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    let nb = acts.nb
+    let o0 = v0 * nb
+    let o1 = v1 * nb
+    let o2 = v2 * nb
+    let o3 = v3 * nb
+    let o4 = v4 * nb
+    let o5 = v5 * nb
+    let o6 = v6 * nb
+    let o7 = v7 * nb
+    let acc0_0 = zero_f32x8()
+    let acc1_0 = zero_f32x8()
+    let mins0 = zero_f32x8()
+    let acc0_1 = zero_f32x8()
+    let acc1_1 = zero_f32x8()
+    let mins1 = zero_f32x8()
+    let acc0_2 = zero_f32x8()
+    let acc1_2 = zero_f32x8()
+    let mins2 = zero_f32x8()
+    let acc0_3 = zero_f32x8()
+    let acc1_3 = zero_f32x8()
+    let mins3 = zero_f32x8()
+    let acc0_4 = zero_f32x8()
+    let acc1_4 = zero_f32x8()
+    let mins4 = zero_f32x8()
+    let acc0_5 = zero_f32x8()
+    let acc1_5 = zero_f32x8()
+    let mins5 = zero_f32x8()
+    let acc0_6 = zero_f32x8()
+    let acc1_6 = zero_f32x8()
+    let mins6 = zero_f32x8()
+    let acc0_7 = zero_f32x8()
+    let acc1_7 = zero_f32x8()
+    let mins7 = zero_f32x8()
+    let mask = nib_mask()
+    for b in 0..nb {
+        let boff = b * BLOCK_Q4_K
+        let blk: [u8] = row[boff .. boff + BLOCK_Q4_K]
+        let w0 = f16_at(blk, 0u64)
+        let wm = f16_at(blk, 2u64)
+        let (scb, mnb) = k4_scale_bytes(blk)
+        let m16 = std.simd.i16x16.widen_u8(mnb)
+        let ib0 = o0 + b
+        let ad0 = acts.d[ib0]
+        let wd0 = w0 * ad0
+        let bb0 = ib0 * 16u64
+        let bsv0: [i16] = acts.bsi[bb0 .. bb0 + 16u64]
+        let prod0 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv0, 0u64))
+        mins0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod0), std.simd.f32x8.splat(wm * ad0), mins0)
+        let ib1 = o1 + b
+        let ad1 = acts.d[ib1]
+        let wd1 = w0 * ad1
+        let bb1 = ib1 * 16u64
+        let bsv1: [i16] = acts.bsi[bb1 .. bb1 + 16u64]
+        let prod1 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv1, 0u64))
+        mins1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod1), std.simd.f32x8.splat(wm * ad1), mins1)
+        let ib2 = o2 + b
+        let ad2 = acts.d[ib2]
+        let wd2 = w0 * ad2
+        let bb2 = ib2 * 16u64
+        let bsv2: [i16] = acts.bsi[bb2 .. bb2 + 16u64]
+        let prod2 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv2, 0u64))
+        mins2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod2), std.simd.f32x8.splat(wm * ad2), mins2)
+        let ib3 = o3 + b
+        let ad3 = acts.d[ib3]
+        let wd3 = w0 * ad3
+        let bb3 = ib3 * 16u64
+        let bsv3: [i16] = acts.bsi[bb3 .. bb3 + 16u64]
+        let prod3 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv3, 0u64))
+        mins3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod3), std.simd.f32x8.splat(wm * ad3), mins3)
+        let ib4 = o4 + b
+        let ad4 = acts.d[ib4]
+        let wd4 = w0 * ad4
+        let bb4 = ib4 * 16u64
+        let bsv4: [i16] = acts.bsi[bb4 .. bb4 + 16u64]
+        let prod4 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv4, 0u64))
+        mins4 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod4), std.simd.f32x8.splat(wm * ad4), mins4)
+        let ib5 = o5 + b
+        let ad5 = acts.d[ib5]
+        let wd5 = w0 * ad5
+        let bb5 = ib5 * 16u64
+        let bsv5: [i16] = acts.bsi[bb5 .. bb5 + 16u64]
+        let prod5 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv5, 0u64))
+        mins5 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod5), std.simd.f32x8.splat(wm * ad5), mins5)
+        let ib6 = o6 + b
+        let ad6 = acts.d[ib6]
+        let wd6 = w0 * ad6
+        let bb6 = ib6 * 16u64
+        let bsv6: [i16] = acts.bsi[bb6 .. bb6 + 16u64]
+        let prod6 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv6, 0u64))
+        mins6 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod6), std.simd.f32x8.splat(wm * ad6), mins6)
+        let ib7 = o7 + b
+        let ad7 = acts.d[ib7]
+        let wd7 = w0 * ad7
+        let bb7 = ib7 * 16u64
+        let bsv7: [i16] = acts.bsi[bb7 .. bb7 + 16u64]
+        let prod7 = std.simd.i16x16.madd(m16, std.simd.i16x16.load_slice(bsv7, 0u64))
+        mins7 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod7), std.simd.f32x8.splat(wm * ad7), mins7)
+        for g in 0..4u64 {
+            let raw = std.simd.u8x32.load(blk, 16u64 + g * 32u64)
+            let qlo = raw & mask
+            let qhi = raw >> 4
+            let sc0 = scb.lane(g * 2u64).to_f32()
+            let sc1 = scb.lane(g * 2u64 + 1u64).to_f32()
+            let z = zero_i32x8()
+            let aq0: [i8] = acts.qs[ib0 * QK_K + g * 64u64 .. ib0 * QK_K + g * 64u64 + 64u64]
+            let aq1: [i8] = acts.qs[ib1 * QK_K + g * 64u64 .. ib1 * QK_K + g * 64u64 + 64u64]
+            let aq2: [i8] = acts.qs[ib2 * QK_K + g * 64u64 .. ib2 * QK_K + g * 64u64 + 64u64]
+            let aq3: [i8] = acts.qs[ib3 * QK_K + g * 64u64 .. ib3 * QK_K + g * 64u64 + 64u64]
+            let aq4: [i8] = acts.qs[ib4 * QK_K + g * 64u64 .. ib4 * QK_K + g * 64u64 + 64u64]
+            let aq5: [i8] = acts.qs[ib5 * QK_K + g * 64u64 .. ib5 * QK_K + g * 64u64 + 64u64]
+            let aq6: [i8] = acts.qs[ib6 * QK_K + g * 64u64 .. ib6 * QK_K + g * 64u64 + 64u64]
+            let aq7: [i8] = acts.qs[ib7 * QK_K + g * 64u64 .. ib7 * QK_K + g * 64u64 + 64u64]
+            let a00 = std.simd.i8x32.load_slice(aq0, 0u64)
+            let a01 = std.simd.i8x32.load_slice(aq0, 32u64)
+            let d00 = std.simd.u8x32.usdot(z, qlo, a00)
+            let d01 = std.simd.u8x32.usdot(z, qhi, a01)
+            acc0_0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d00), std.simd.f32x8.splat(wd0 * sc0), acc0_0)
+            acc1_0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d01), std.simd.f32x8.splat(wd0 * sc1), acc1_0)
+            let a10 = std.simd.i8x32.load_slice(aq1, 0u64)
+            let a11 = std.simd.i8x32.load_slice(aq1, 32u64)
+            let d10 = std.simd.u8x32.usdot(z, qlo, a10)
+            let d11 = std.simd.u8x32.usdot(z, qhi, a11)
+            acc0_1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d10), std.simd.f32x8.splat(wd1 * sc0), acc0_1)
+            acc1_1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d11), std.simd.f32x8.splat(wd1 * sc1), acc1_1)
+            let a20 = std.simd.i8x32.load_slice(aq2, 0u64)
+            let a21 = std.simd.i8x32.load_slice(aq2, 32u64)
+            let d20 = std.simd.u8x32.usdot(z, qlo, a20)
+            let d21 = std.simd.u8x32.usdot(z, qhi, a21)
+            acc0_2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d20), std.simd.f32x8.splat(wd2 * sc0), acc0_2)
+            acc1_2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d21), std.simd.f32x8.splat(wd2 * sc1), acc1_2)
+            let a30 = std.simd.i8x32.load_slice(aq3, 0u64)
+            let a31 = std.simd.i8x32.load_slice(aq3, 32u64)
+            let d30 = std.simd.u8x32.usdot(z, qlo, a30)
+            let d31 = std.simd.u8x32.usdot(z, qhi, a31)
+            acc0_3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d30), std.simd.f32x8.splat(wd3 * sc0), acc0_3)
+            acc1_3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d31), std.simd.f32x8.splat(wd3 * sc1), acc1_3)
+            let a40 = std.simd.i8x32.load_slice(aq4, 0u64)
+            let a41 = std.simd.i8x32.load_slice(aq4, 32u64)
+            let d40 = std.simd.u8x32.usdot(z, qlo, a40)
+            let d41 = std.simd.u8x32.usdot(z, qhi, a41)
+            acc0_4 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d40), std.simd.f32x8.splat(wd4 * sc0), acc0_4)
+            acc1_4 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d41), std.simd.f32x8.splat(wd4 * sc1), acc1_4)
+            let a50 = std.simd.i8x32.load_slice(aq5, 0u64)
+            let a51 = std.simd.i8x32.load_slice(aq5, 32u64)
+            let d50 = std.simd.u8x32.usdot(z, qlo, a50)
+            let d51 = std.simd.u8x32.usdot(z, qhi, a51)
+            acc0_5 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d50), std.simd.f32x8.splat(wd5 * sc0), acc0_5)
+            acc1_5 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d51), std.simd.f32x8.splat(wd5 * sc1), acc1_5)
+            let a60 = std.simd.i8x32.load_slice(aq6, 0u64)
+            let a61 = std.simd.i8x32.load_slice(aq6, 32u64)
+            let d60 = std.simd.u8x32.usdot(z, qlo, a60)
+            let d61 = std.simd.u8x32.usdot(z, qhi, a61)
+            acc0_6 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d60), std.simd.f32x8.splat(wd6 * sc0), acc0_6)
+            acc1_6 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d61), std.simd.f32x8.splat(wd6 * sc1), acc1_6)
+            let a70 = std.simd.i8x32.load_slice(aq7, 0u64)
+            let a71 = std.simd.i8x32.load_slice(aq7, 32u64)
+            let d70 = std.simd.u8x32.usdot(z, qlo, a70)
+            let d71 = std.simd.u8x32.usdot(z, qhi, a71)
+            acc0_7 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d70), std.simd.f32x8.splat(wd7 * sc0), acc0_7)
+            acc1_7 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d71), std.simd.f32x8.splat(wd7 * sc1), acc1_7)
+        }
+    }
+    let r0 = std.simd.f32x8.reduce_add(((acc0_0 + acc1_0) - mins0))
+    let r1 = std.simd.f32x8.reduce_add(((acc0_1 + acc1_1) - mins1))
+    let r2 = std.simd.f32x8.reduce_add(((acc0_2 + acc1_2) - mins2))
+    let r3 = std.simd.f32x8.reduce_add(((acc0_3 + acc1_3) - mins3))
+    let r4 = std.simd.f32x8.reduce_add(((acc0_4 + acc1_4) - mins4))
+    let r5 = std.simd.f32x8.reduce_add(((acc0_5 + acc1_5) - mins5))
+    let r6 = std.simd.f32x8.reduce_add(((acc0_6 + acc1_6) - mins6))
+    let r7 = std.simd.f32x8.reduce_add(((acc0_7 + acc1_7) - mins7))
+    (r0, r1, r2, r3, r4, r5, r6, r7)
+}
+
+@inline(always) pub fn dot_q5_k_act(row: [u8], act: Act) -> f32 {
+    let nb = act.d.len()
+    let acc0 = zero_f32x8()
+    let acc1 = zero_f32x8()
+    let mins = zero_f32x8()
+    let mask = nib_mask()
+    for b in 0..nb {
+        let boff = b * BLOCK_Q5_K
+        let blk: [u8] = row[boff .. boff + BLOCK_Q5_K]
+        let abase = b * QK_K
+        let aq: [i8] = act.qs[abase .. abase + QK_K]
+        let bbase = b * 16u64
+        let bsv: [i16] = act.bsi[bbase .. bbase + 16u64]
+        let ad = act.d[b]
+        let wd = f16_at(blk, 0u64) * ad
+        let wdmin = f16_at(blk, 2u64) * ad
+        let (scb, mnb) = k4_scale_bytes(blk)
+        let m16 = std.simd.i16x16.widen_u8(mnb)
+        let bs16 = std.simd.i16x16.load_slice(bsv, 0u64)
+        let prod = std.simd.i16x16.madd(m16, bs16)
+        mins = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod), std.simd.f32x8.splat(wdmin), mins)
+        let qh = std.simd.u8x32.load(blk, 16u64)
+        let one = std.simd.u8x32.splat(1u8)
+        for g in 0..4u64 {
+            let raw = std.simd.u8x32.load(blk, 48u64 + g * 32u64)
+            let h = qh >> (2u8 * g.to_u8())
+            let qlo = (raw & mask) | ((h & one) << 4)
+            let qhi = (raw >> 4) | (((h >> 1u8) & one) << 4)
+            let a0 = std.simd.i8x32.load_slice(aq, g * 64u64)
+            let a1 = std.simd.i8x32.load_slice(aq, g * 64u64 + 32u64)
+            let z = zero_i32x8()
+            let d0 = std.simd.u8x32.usdot(z, qlo, a0)
+            let d1 = std.simd.u8x32.usdot(z, qhi, a1)
+            let s0 = std.simd.f32x8.splat(wd * scb.lane(g * 2u64).to_f32())
+            let s1 = std.simd.f32x8.splat(wd * scb.lane(g * 2u64 + 1u64).to_f32())
+            acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d0), s0, acc0)
+            acc1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d1), s1, acc1)
+        }
+    }
+    std.simd.f32x8.reduce_add(((acc0 + acc1) - mins))
+}
+
+@inline(always) pub fn dot_q8_0_act(row: [u8], act: Act) -> f32 {
+    let nb = act.d.len()
+    let acc0 = zero_f32x8()
+    let acc1 = zero_f32x8()
+    let bias: f32 = 0.0
+    let flip = sign_flip()
+    for b in 0..nb {
+        let ad = act.d[b]
+        let abase = b * QK_K
+        let aq: [i8] = act.qs[abase .. abase + QK_K]
+        let bbase = b * 8u64
+        let bsb: [f32] = act.bsum32[bbase .. bbase + 8u64]
+        let boff = b * 8u64 * BLOCK_Q8_0
+        let blk: [u8] = row[boff .. boff + 8u64 * BLOCK_Q8_0]
+        for ib in 0..8u64 {
+            let off = ib * BLOCK_Q8_0
+            let wd = f16_at(blk, off) * ad
+            let raw = std.simd.u8x32.load(blk, off + 2u64)
+            let wu = raw ^ flip
+            let a = std.simd.i8x32.load_slice(aq, ib * 32u64)
+            let dv = std.simd.u8x32.usdot(zero_i32x8(), wu, a)
+            if ib % 2u64 == 0u64 {
+                acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(dv), std.simd.f32x8.splat(wd), acc0)
+            } else {
+                acc1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(dv), std.simd.f32x8.splat(wd), acc1)
+            }
+            bias += wd * 128.0 * bsb[ib]
+        }
+    }
+    hsum_scale((acc0 + acc1), bias)
+}
+
+@inline(always)
+fn iq4_ls16(blk: [u8]) -> simd<i16, 16> {
+    let v = std.simd.u8x16.load(blk, 2u64)
+    let ia: [u8; 16] = [2, 2, 3, 3, 4, 4, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0]
+    let me: [u8; 16] = [15, 0, 15, 0, 15, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mo: [u8; 16] = [0, 15, 0, 15, 0, 15, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0]
+    let pa = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(ia))
+    let low = (pa & std.simd.u8x16.from_array(me)) | ((pa >> 4u8) & std.simd.u8x16.from_array(mo))
+    let ib: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    let pb = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(ib))
+    let n0 = pb & std.simd.u8x16.splat(15u8)
+    let n1 = (pb >> 4u8) & std.simd.u8x16.splat(15u8)
+    let mln: [u8; 16] = [15, 15, 0, 0, 15, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mhn: [u8; 16] = [0, 0, 15, 15, 0, 0, 15, 15, 0, 0, 0, 0, 0, 0, 0, 0]
+    let nib = (n0 & std.simd.u8x16.from_array(mln)) | (n1 & std.simd.u8x16.from_array(mhn))
+    let t1v: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+    let t2v: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+    let t1 = std.simd.u8x16.swizzle(std.simd.u8x16.from_array(t1v), nib)
+    let t2 = std.simd.u8x16.swizzle(std.simd.u8x16.from_array(t2v), nib)
+    let mp1: [u8; 16] = [15, 0, 15, 0, 15, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mp2: [u8; 16] = [0, 15, 0, 15, 0, 15, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0]
+    let hi = ((t1 & std.simd.u8x16.from_array(mp1)) | (t2 & std.simd.u8x16.from_array(mp2))) << 4
+    let low16 = std.simd.i16x16.widen_u8(low)
+    let hi16 = std.simd.i16x16.widen_u8(hi)
+    low16 | hi16
+}
+
+@inline(always)
+fn spread_pair(sa: f32, sb: f32) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([sa, sa, sa, sa, sb, sb, sb, sb])
+}
+
+@inline(always) pub fn dot_iq4_xs_act(row: [u8], act: Act) -> f32 {
+    let nb = act.d.len()
+    let tbl = iq4_tbl_biased()
+    let mask = nib_mask()
+    let acc0 = zero_f32x8()
+    let acc1 = zero_f32x8()
+    let bias = zero_f32x8()
+    let c32 = std.simd.i16x16.splat(32i16)
+    for b in 0..nb {
+        let boff = b * BLOCK_IQ4_XS
+        let blk: [u8] = row[boff .. boff + BLOCK_IQ4_XS]
+        let abase = b * QK_K
+        let aq: [i8] = act.qs_iq[abase .. abase + QK_K]
+        let bbase = b * 16u64
+        let bsv: [i16] = act.bsi[bbase .. bbase + 16u64]
+        let ad = act.d[b]
+        let wd = f16_at(blk, 0u64) * ad
+        let ls16 = iq4_ls16(blk)
+        let lsm = (ls16 - c32)
+        let bs16 = std.simd.i16x16.load_slice(bsv, 0u64)
+        let prod = std.simd.i16x16.madd(lsm, bs16)
+        bias = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod), std.simd.f32x8.splat(wd * 128.0), bias)
+        for g in 0..4u64 {
+            let raw = std.simd.u8x32.load(blk, 8u64 + g * 32u64)
+            let q0 = std.simd.u8x32.swizzle(tbl, raw & mask)
+            let q1 = std.simd.u8x32.swizzle(tbl, raw >> 4)
+            let a0 = std.simd.i8x32.load_slice(aq, g * 64u64)
+            let a1 = std.simd.i8x32.load_slice(aq, g * 64u64 + 32u64)
+            let z = zero_i32x8()
+            let d0 = std.simd.u8x32.usdot(z, q0, a0)
+            let d1 = std.simd.u8x32.usdot(z, q1, a1)
+            let sa = wd * lsm.lane(g * 2u64).to_f32()
+            let sb = wd * lsm.lane(g * 2u64 + 1u64).to_f32()
+            let sv = spread_pair(sa, sb)
+            acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d0), sv, acc0)
+            acc1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d1), sv, acc1)
+        }
+    }
+    std.simd.f32x8.reduce_add(((acc0 + acc1) - bias))
+}
+
+@inline(always)
+pub fn dot_iq4_xs_act2(row: [u8], acts: ActMul, v0: u64, v1: u64) -> (f32, f32) {
+    let nb = acts.nb
+    let o0 = v0 * nb
+    let o1 = v1 * nb
+    let tbl = iq4_tbl_biased()
+    let mask = nib_mask()
+    let acc0a = zero_f32x8()
+    let acc1a = zero_f32x8()
+    let biasa = zero_f32x8()
+    let acc0b = zero_f32x8()
+    let acc1b = zero_f32x8()
+    let biasb = zero_f32x8()
+    let c32 = std.simd.i16x16.splat(32i16)
+    for b in 0..nb {
+        let boff = b * BLOCK_IQ4_XS
+        let blk: [u8] = row[boff .. boff + BLOCK_IQ4_XS]
+        let ib0 = o0 + b
+        let ib1 = o1 + b
+        let ad0 = acts.d[ib0]
+        let ad1 = acts.d[ib1]
+        let wd0 = f16_at(blk, 0u64) * ad0
+        let wd1 = f16_at(blk, 0u64) * ad1
+        let ls16 = iq4_ls16(blk)
+        let lsm = (ls16 - c32)
+        let bb0 = ib0 * 16u64
+        let bsv0: [i16] = acts.bsi[bb0 .. bb0 + 16u64]
+        let bb1 = ib1 * 16u64
+        let bsv1: [i16] = acts.bsi[bb1 .. bb1 + 16u64]
+        let prod0 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv0, 0u64))
+        biasa = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod0), std.simd.f32x8.splat(wd0 * 128.0), biasa)
+        let prod1 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv1, 0u64))
+        biasb = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod1), std.simd.f32x8.splat(wd1 * 128.0), biasb)
+        let qb0 = ib0 * QK_K
+        let aq0: [i8] = acts.qs_iq[qb0 .. qb0 + QK_K]
+        let qb1 = ib1 * QK_K
+        let aq1: [i8] = acts.qs_iq[qb1 .. qb1 + QK_K]
+        for g in 0..4u64 {
+            let raw = std.simd.u8x32.load(blk, 8u64 + g * 32u64)
+            let q0 = std.simd.u8x32.swizzle(tbl, raw & mask)
+            let q1 = std.simd.u8x32.swizzle(tbl, raw >> 4)
+            let a00 = std.simd.i8x32.load_slice(aq0, g * 64u64)
+            let a01 = std.simd.i8x32.load_slice(aq0, g * 64u64 + 32u64)
+            let a10 = std.simd.i8x32.load_slice(aq1, g * 64u64)
+            let a11 = std.simd.i8x32.load_slice(aq1, g * 64u64 + 32u64)
+            let z = zero_i32x8()
+            let d00 = std.simd.u8x32.usdot(z, q0, a00)
+            let d01 = std.simd.u8x32.usdot(z, q1, a01)
+            let d10 = std.simd.u8x32.usdot(z, q0, a10)
+            let d11 = std.simd.u8x32.usdot(z, q1, a11)
+            let lsa = lsm.lane(g * 2u64).to_f32()
+            let lsb = lsm.lane(g * 2u64 + 1u64).to_f32()
+            let sv0 = spread_pair(wd0 * lsa, wd0 * lsb)
+            let sv1 = spread_pair(wd1 * lsa, wd1 * lsb)
+            acc0a = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d00), sv0, acc0a)
+            acc1a = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d01), sv0, acc1a)
+            acc0b = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d10), sv1, acc0b)
+            acc1b = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d11), sv1, acc1b)
+        }
+    }
+    let r0 = std.simd.f32x8.reduce_add(((acc0a + acc1a) - biasa))
+    let r1 = std.simd.f32x8.reduce_add(((acc0b + acc1b) - biasb))
+    (r0, r1)
+}
+
+@inline(always)
+pub fn dot_iq4_xs_act4(row: [u8], acts: ActMul, v0: u64, v1: u64, v2: u64, v3: u64) -> (f32, f32, f32, f32) {
+    let nb = acts.nb
+    let o0 = v0 * nb
+    let o1 = v1 * nb
+    let o2 = v2 * nb
+    let o3 = v3 * nb
+    let tbl = iq4_tbl_biased()
+    let mask = nib_mask()
+    let acc0_0 = zero_f32x8()
+    let acc1_0 = zero_f32x8()
+    let bias0 = zero_f32x8()
+    let acc0_1 = zero_f32x8()
+    let acc1_1 = zero_f32x8()
+    let bias1 = zero_f32x8()
+    let acc0_2 = zero_f32x8()
+    let acc1_2 = zero_f32x8()
+    let bias2 = zero_f32x8()
+    let acc0_3 = zero_f32x8()
+    let acc1_3 = zero_f32x8()
+    let bias3 = zero_f32x8()
+    let c32 = std.simd.i16x16.splat(32i16)
+    for b in 0..nb {
+        let boff = b * BLOCK_IQ4_XS
+        let blk: [u8] = row[boff .. boff + BLOCK_IQ4_XS]
+        let ib0 = o0 + b
+        let ib1 = o1 + b
+        let ib2 = o2 + b
+        let ib3 = o3 + b
+        let ad0 = acts.d[ib0]
+        let ad1 = acts.d[ib1]
+        let ad2 = acts.d[ib2]
+        let ad3 = acts.d[ib3]
+        let wd0 = f16_at(blk, 0u64) * ad0
+        let wd1 = f16_at(blk, 0u64) * ad1
+        let wd2 = f16_at(blk, 0u64) * ad2
+        let wd3 = f16_at(blk, 0u64) * ad3
+        let ls16 = iq4_ls16(blk)
+        let lsm = (ls16 - c32)
+        let bb0 = ib0 * 16u64
+        let bsv0: [i16] = acts.bsi[bb0 .. bb0 + 16u64]
+        let bb1 = ib1 * 16u64
+        let bsv1: [i16] = acts.bsi[bb1 .. bb1 + 16u64]
+        let bb2 = ib2 * 16u64
+        let bsv2: [i16] = acts.bsi[bb2 .. bb2 + 16u64]
+        let bb3 = ib3 * 16u64
+        let bsv3: [i16] = acts.bsi[bb3 .. bb3 + 16u64]
+        let prod0 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv0, 0u64))
+        bias0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod0), std.simd.f32x8.splat(wd0 * 128.0), bias0)
+        let prod1 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv1, 0u64))
+        bias1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod1), std.simd.f32x8.splat(wd1 * 128.0), bias1)
+        let prod2 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv2, 0u64))
+        bias2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod2), std.simd.f32x8.splat(wd2 * 128.0), bias2)
+        let prod3 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv3, 0u64))
+        bias3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod3), std.simd.f32x8.splat(wd3 * 128.0), bias3)
+        let qb0 = ib0 * QK_K
+        let aq0: [i8] = acts.qs_iq[qb0 .. qb0 + QK_K]
+        let qb1 = ib1 * QK_K
+        let aq1: [i8] = acts.qs_iq[qb1 .. qb1 + QK_K]
+        let qb2 = ib2 * QK_K
+        let aq2: [i8] = acts.qs_iq[qb2 .. qb2 + QK_K]
+        let qb3 = ib3 * QK_K
+        let aq3: [i8] = acts.qs_iq[qb3 .. qb3 + QK_K]
+        for g in 0..4u64 {
+            let raw = std.simd.u8x32.load(blk, 8u64 + g * 32u64)
+            let q0 = std.simd.u8x32.swizzle(tbl, raw & mask)
+            let q1 = std.simd.u8x32.swizzle(tbl, raw >> 4)
+            let a00 = std.simd.i8x32.load_slice(aq0, g * 64u64)
+            let a01 = std.simd.i8x32.load_slice(aq0, g * 64u64 + 32u64)
+            let a10 = std.simd.i8x32.load_slice(aq1, g * 64u64)
+            let a11 = std.simd.i8x32.load_slice(aq1, g * 64u64 + 32u64)
+            let a20 = std.simd.i8x32.load_slice(aq2, g * 64u64)
+            let a21 = std.simd.i8x32.load_slice(aq2, g * 64u64 + 32u64)
+            let a30 = std.simd.i8x32.load_slice(aq3, g * 64u64)
+            let a31 = std.simd.i8x32.load_slice(aq3, g * 64u64 + 32u64)
+            let z = zero_i32x8()
+            let d00 = std.simd.u8x32.usdot(z, q0, a00)
+            let d01 = std.simd.u8x32.usdot(z, q1, a01)
+            let d10 = std.simd.u8x32.usdot(z, q0, a10)
+            let d11 = std.simd.u8x32.usdot(z, q1, a11)
+            let d20 = std.simd.u8x32.usdot(z, q0, a20)
+            let d21 = std.simd.u8x32.usdot(z, q1, a21)
+            let d30 = std.simd.u8x32.usdot(z, q0, a30)
+            let d31 = std.simd.u8x32.usdot(z, q1, a31)
+            let lsa = lsm.lane(g * 2u64).to_f32()
+            let lsb = lsm.lane(g * 2u64 + 1u64).to_f32()
+            let sv0 = spread_pair(wd0 * lsa, wd0 * lsb)
+            let sv1 = spread_pair(wd1 * lsa, wd1 * lsb)
+            let sv2 = spread_pair(wd2 * lsa, wd2 * lsb)
+            let sv3 = spread_pair(wd3 * lsa, wd3 * lsb)
+            acc0_0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d00), sv0, acc0_0)
+            acc1_0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d01), sv0, acc1_0)
+            acc0_1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d10), sv1, acc0_1)
+            acc1_1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d11), sv1, acc1_1)
+            acc0_2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d20), sv2, acc0_2)
+            acc1_2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d21), sv2, acc1_2)
+            acc0_3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d30), sv3, acc0_3)
+            acc1_3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d31), sv3, acc1_3)
+        }
+    }
+    let r0 = std.simd.f32x8.reduce_add(((acc0_0 + acc1_0) - bias0))
+    let r1 = std.simd.f32x8.reduce_add(((acc0_1 + acc1_1) - bias1))
+    let r2 = std.simd.f32x8.reduce_add(((acc0_2 + acc1_2) - bias2))
+    let r3 = std.simd.f32x8.reduce_add(((acc0_3 + acc1_3) - bias3))
+    (r0, r1, r2, r3)
+}
+
+@inline(always)
+pub fn dot_iq4_xs_act8(row: [u8], acts: ActMul, v0: u64, v1: u64, v2: u64, v3: u64, v4: u64, v5: u64, v6: u64, v7: u64) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    let nb = acts.nb
+    let o0 = v0 * nb
+    let o1 = v1 * nb
+    let o2 = v2 * nb
+    let o3 = v3 * nb
+    let o4 = v4 * nb
+    let o5 = v5 * nb
+    let o6 = v6 * nb
+    let o7 = v7 * nb
+    let tbl = iq4_tbl_biased()
+    let mask = nib_mask()
+    let acc0_0 = zero_f32x8()
+    let acc1_0 = zero_f32x8()
+    let bias0 = zero_f32x8()
+    let acc0_1 = zero_f32x8()
+    let acc1_1 = zero_f32x8()
+    let bias1 = zero_f32x8()
+    let acc0_2 = zero_f32x8()
+    let acc1_2 = zero_f32x8()
+    let bias2 = zero_f32x8()
+    let acc0_3 = zero_f32x8()
+    let acc1_3 = zero_f32x8()
+    let bias3 = zero_f32x8()
+    let acc0_4 = zero_f32x8()
+    let acc1_4 = zero_f32x8()
+    let bias4 = zero_f32x8()
+    let acc0_5 = zero_f32x8()
+    let acc1_5 = zero_f32x8()
+    let bias5 = zero_f32x8()
+    let acc0_6 = zero_f32x8()
+    let acc1_6 = zero_f32x8()
+    let bias6 = zero_f32x8()
+    let acc0_7 = zero_f32x8()
+    let acc1_7 = zero_f32x8()
+    let bias7 = zero_f32x8()
+    let c32 = std.simd.i16x16.splat(32i16)
+    for b in 0..nb {
+        let boff = b * BLOCK_IQ4_XS
+        let blk: [u8] = row[boff .. boff + BLOCK_IQ4_XS]
+        let w0 = f16_at(blk, 0u64)
+        let ls16 = iq4_ls16(blk)
+        let lsm = (ls16 - c32)
+        let ib0 = o0 + b
+        let ad0 = acts.d[ib0]
+        let wd0 = w0 * ad0
+        let bb0 = ib0 * 16u64
+        let bsv0: [i16] = acts.bsi[bb0 .. bb0 + 16u64]
+        let prod0 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv0, 0u64))
+        bias0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod0), std.simd.f32x8.splat(wd0 * 128.0), bias0)
+        let ib1 = o1 + b
+        let ad1 = acts.d[ib1]
+        let wd1 = w0 * ad1
+        let bb1 = ib1 * 16u64
+        let bsv1: [i16] = acts.bsi[bb1 .. bb1 + 16u64]
+        let prod1 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv1, 0u64))
+        bias1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod1), std.simd.f32x8.splat(wd1 * 128.0), bias1)
+        let ib2 = o2 + b
+        let ad2 = acts.d[ib2]
+        let wd2 = w0 * ad2
+        let bb2 = ib2 * 16u64
+        let bsv2: [i16] = acts.bsi[bb2 .. bb2 + 16u64]
+        let prod2 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv2, 0u64))
+        bias2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod2), std.simd.f32x8.splat(wd2 * 128.0), bias2)
+        let ib3 = o3 + b
+        let ad3 = acts.d[ib3]
+        let wd3 = w0 * ad3
+        let bb3 = ib3 * 16u64
+        let bsv3: [i16] = acts.bsi[bb3 .. bb3 + 16u64]
+        let prod3 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv3, 0u64))
+        bias3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod3), std.simd.f32x8.splat(wd3 * 128.0), bias3)
+        let ib4 = o4 + b
+        let ad4 = acts.d[ib4]
+        let wd4 = w0 * ad4
+        let bb4 = ib4 * 16u64
+        let bsv4: [i16] = acts.bsi[bb4 .. bb4 + 16u64]
+        let prod4 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv4, 0u64))
+        bias4 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod4), std.simd.f32x8.splat(wd4 * 128.0), bias4)
+        let ib5 = o5 + b
+        let ad5 = acts.d[ib5]
+        let wd5 = w0 * ad5
+        let bb5 = ib5 * 16u64
+        let bsv5: [i16] = acts.bsi[bb5 .. bb5 + 16u64]
+        let prod5 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv5, 0u64))
+        bias5 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod5), std.simd.f32x8.splat(wd5 * 128.0), bias5)
+        let ib6 = o6 + b
+        let ad6 = acts.d[ib6]
+        let wd6 = w0 * ad6
+        let bb6 = ib6 * 16u64
+        let bsv6: [i16] = acts.bsi[bb6 .. bb6 + 16u64]
+        let prod6 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv6, 0u64))
+        bias6 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod6), std.simd.f32x8.splat(wd6 * 128.0), bias6)
+        let ib7 = o7 + b
+        let ad7 = acts.d[ib7]
+        let wd7 = w0 * ad7
+        let bb7 = ib7 * 16u64
+        let bsv7: [i16] = acts.bsi[bb7 .. bb7 + 16u64]
+        let prod7 = std.simd.i16x16.madd(lsm, std.simd.i16x16.load_slice(bsv7, 0u64))
+        bias7 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(prod7), std.simd.f32x8.splat(wd7 * 128.0), bias7)
+        for g in 0..4u64 {
+            let raw = std.simd.u8x32.load(blk, 8u64 + g * 32u64)
+            let q0 = std.simd.u8x32.swizzle(tbl, raw & mask)
+            let q1 = std.simd.u8x32.swizzle(tbl, raw >> 4)
+            let lsa = lsm.lane(g * 2u64).to_f32()
+            let lsb = lsm.lane(g * 2u64 + 1u64).to_f32()
+            let z = zero_i32x8()
+            let aq0: [i8] = acts.qs_iq[ib0 * QK_K + g * 64u64 .. ib0 * QK_K + g * 64u64 + 64u64]
+            let aq1: [i8] = acts.qs_iq[ib1 * QK_K + g * 64u64 .. ib1 * QK_K + g * 64u64 + 64u64]
+            let aq2: [i8] = acts.qs_iq[ib2 * QK_K + g * 64u64 .. ib2 * QK_K + g * 64u64 + 64u64]
+            let aq3: [i8] = acts.qs_iq[ib3 * QK_K + g * 64u64 .. ib3 * QK_K + g * 64u64 + 64u64]
+            let aq4: [i8] = acts.qs_iq[ib4 * QK_K + g * 64u64 .. ib4 * QK_K + g * 64u64 + 64u64]
+            let aq5: [i8] = acts.qs_iq[ib5 * QK_K + g * 64u64 .. ib5 * QK_K + g * 64u64 + 64u64]
+            let aq6: [i8] = acts.qs_iq[ib6 * QK_K + g * 64u64 .. ib6 * QK_K + g * 64u64 + 64u64]
+            let aq7: [i8] = acts.qs_iq[ib7 * QK_K + g * 64u64 .. ib7 * QK_K + g * 64u64 + 64u64]
+            let a00 = std.simd.i8x32.load_slice(aq0, 0u64)
+            let a01 = std.simd.i8x32.load_slice(aq0, 32u64)
+            let d00 = std.simd.u8x32.usdot(z, q0, a00)
+            let d01 = std.simd.u8x32.usdot(z, q1, a01)
+            let sv0 = spread_pair(wd0 * lsa, wd0 * lsb)
+            acc0_0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d00), sv0, acc0_0)
+            acc1_0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d01), sv0, acc1_0)
+            let a10 = std.simd.i8x32.load_slice(aq1, 0u64)
+            let a11 = std.simd.i8x32.load_slice(aq1, 32u64)
+            let d10 = std.simd.u8x32.usdot(z, q0, a10)
+            let d11 = std.simd.u8x32.usdot(z, q1, a11)
+            let sv1 = spread_pair(wd1 * lsa, wd1 * lsb)
+            acc0_1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d10), sv1, acc0_1)
+            acc1_1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d11), sv1, acc1_1)
+            let a20 = std.simd.i8x32.load_slice(aq2, 0u64)
+            let a21 = std.simd.i8x32.load_slice(aq2, 32u64)
+            let d20 = std.simd.u8x32.usdot(z, q0, a20)
+            let d21 = std.simd.u8x32.usdot(z, q1, a21)
+            let sv2 = spread_pair(wd2 * lsa, wd2 * lsb)
+            acc0_2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d20), sv2, acc0_2)
+            acc1_2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d21), sv2, acc1_2)
+            let a30 = std.simd.i8x32.load_slice(aq3, 0u64)
+            let a31 = std.simd.i8x32.load_slice(aq3, 32u64)
+            let d30 = std.simd.u8x32.usdot(z, q0, a30)
+            let d31 = std.simd.u8x32.usdot(z, q1, a31)
+            let sv3 = spread_pair(wd3 * lsa, wd3 * lsb)
+            acc0_3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d30), sv3, acc0_3)
+            acc1_3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d31), sv3, acc1_3)
+            let a40 = std.simd.i8x32.load_slice(aq4, 0u64)
+            let a41 = std.simd.i8x32.load_slice(aq4, 32u64)
+            let d40 = std.simd.u8x32.usdot(z, q0, a40)
+            let d41 = std.simd.u8x32.usdot(z, q1, a41)
+            let sv4 = spread_pair(wd4 * lsa, wd4 * lsb)
+            acc0_4 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d40), sv4, acc0_4)
+            acc1_4 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d41), sv4, acc1_4)
+            let a50 = std.simd.i8x32.load_slice(aq5, 0u64)
+            let a51 = std.simd.i8x32.load_slice(aq5, 32u64)
+            let d50 = std.simd.u8x32.usdot(z, q0, a50)
+            let d51 = std.simd.u8x32.usdot(z, q1, a51)
+            let sv5 = spread_pair(wd5 * lsa, wd5 * lsb)
+            acc0_5 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d50), sv5, acc0_5)
+            acc1_5 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d51), sv5, acc1_5)
+            let a60 = std.simd.i8x32.load_slice(aq6, 0u64)
+            let a61 = std.simd.i8x32.load_slice(aq6, 32u64)
+            let d60 = std.simd.u8x32.usdot(z, q0, a60)
+            let d61 = std.simd.u8x32.usdot(z, q1, a61)
+            let sv6 = spread_pair(wd6 * lsa, wd6 * lsb)
+            acc0_6 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d60), sv6, acc0_6)
+            acc1_6 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d61), sv6, acc1_6)
+            let a70 = std.simd.i8x32.load_slice(aq7, 0u64)
+            let a71 = std.simd.i8x32.load_slice(aq7, 32u64)
+            let d70 = std.simd.u8x32.usdot(z, q0, a70)
+            let d71 = std.simd.u8x32.usdot(z, q1, a71)
+            let sv7 = spread_pair(wd7 * lsa, wd7 * lsb)
+            acc0_7 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d70), sv7, acc0_7)
+            acc1_7 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d71), sv7, acc1_7)
+        }
+    }
+    let r0 = std.simd.f32x8.reduce_add(((acc0_0 + acc1_0) - bias0))
+    let r1 = std.simd.f32x8.reduce_add(((acc0_1 + acc1_1) - bias1))
+    let r2 = std.simd.f32x8.reduce_add(((acc0_2 + acc1_2) - bias2))
+    let r3 = std.simd.f32x8.reduce_add(((acc0_3 + acc1_3) - bias3))
+    let r4 = std.simd.f32x8.reduce_add(((acc0_4 + acc1_4) - bias4))
+    let r5 = std.simd.f32x8.reduce_add(((acc0_5 + acc1_5) - bias5))
+    let r6 = std.simd.f32x8.reduce_add(((acc0_6 + acc1_6) - bias6))
+    let r7 = std.simd.f32x8.reduce_add(((acc0_7 + acc1_7) - bias7))
+    (r0, r1, r2, r3, r4, r5, r6, r7)
+}
+
+@inline(always)
+fn spread_half(sv: simd<f32, 8>, i: u64, j: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(sv, i), std.simd.f32x8.lane(sv, i), std.simd.f32x8.lane(sv, i), std.simd.f32x8.lane(sv, i),
+        std.simd.f32x8.lane(sv, j), std.simd.f32x8.lane(sv, j), std.simd.f32x8.lane(sv, j), std.simd.f32x8.lane(sv, j),
+    ])
+}
+
+@inline(always) pub fn dot_q6_k_act(row: [u8], act: Act) -> f32 {
+    let nb = act.d.len()
+    let acc0 = zero_f32x8()
+    let acc1 = zero_f32x8()
+    let bias = zero_f32x8()
+    let mask = nib_mask()
+    let mask3 = std.simd.u8x32.splat(3u8)
+    for b in 0..nb {
+        let boff = b * BLOCK_Q6_K
+        let blk: [u8] = row[boff .. boff + BLOCK_Q6_K]
+        let abase = b * QK_K
+        let aq: [i8] = act.qs[abase .. abase + QK_K]
+        let bbase = b * 16u64
+        let bsa: [f32] = act.bsum16[bbase .. bbase + 16u64]
+        let bsb0: [f32] = bsa[0u64 .. 8u64]
+        let bsb1: [f32] = bsa[8u64 .. 16u64]
+        let ad = act.d[b]
+        let wd = f16_at(blk, 208u64) * ad
+        let scv = std.simd.i8x16.load(blk, 192u64)
+        let s16 = std.simd.i16x16.widen_i8(scv)
+        let sa: [i16; 16] = std.simd.i16x16.to_array(s16)
+        let s32_0 = std.simd.i32x8.from_array([
+            sa[0].to_i32(), sa[1].to_i32(), sa[2].to_i32(), sa[3].to_i32(),
+            sa[4].to_i32(), sa[5].to_i32(), sa[6].to_i32(), sa[7].to_i32(),
+        ])
+        let s32_1 = std.simd.i32x8.from_array([
+            sa[8].to_i32(), sa[9].to_i32(), sa[10].to_i32(), sa[11].to_i32(),
+            sa[12].to_i32(), sa[13].to_i32(), sa[14].to_i32(), sa[15].to_i32(),
+        ])
+        for c in 0..2u64 {
+            let s32 = if c == 0u64 { s32_0 } else { s32_1 }
+            let bsb: [f32] = if c == 0u64 { bsb0 } else { bsb1 }
+            let sv = (std.simd.i32x8.to_f32(s32) * std.simd.f32x8.splat(wd))
+            bias = std.simd.f32x8.fma(sv, std.simd.f32x8.load_slice(bsb, 0u64), bias)
+            let qla = std.simd.u8x32.load(blk, c * 64u64)
+            let qlb = std.simd.u8x32.load(blk, c * 64u64 + 32u64)
+            let qh = std.simd.u8x32.load(blk, 128u64 + c * 32u64)
+            let q1 = (qla & mask) | ((qh & mask3) << 4)
+            let q2 = (qlb & mask) | (((qh >> 2u8) & mask3) << 4)
+            let q3 = (qla >> 4) | (((qh >> 4u8) & mask3) << 4)
+            let q4 = (qlb >> 4) | (((qh >> 6u8) & mask3) << 4)
+            let aoff = c * 128u64
+            let a1 = std.simd.i8x32.load_slice(aq, aoff)
+            let a2 = std.simd.i8x32.load_slice(aq, aoff + 32u64)
+            let a3 = std.simd.i8x32.load_slice(aq, aoff + 64u64)
+            let a4 = std.simd.i8x32.load_slice(aq, aoff + 96u64)
+            let z = zero_i32x8()
+            let d1 = std.simd.u8x32.usdot(z, q1, a1)
+            let d2 = std.simd.u8x32.usdot(z, q2, a2)
+            let d3 = std.simd.u8x32.usdot(z, q3, a3)
+            let d4 = std.simd.u8x32.usdot(z, q4, a4)
+            acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d1), spread_half(sv, 0u64, 1u64), acc0)
+            acc1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d2), spread_half(sv, 2u64, 3u64), acc1)
+            acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d3), spread_half(sv, 4u64, 5u64), acc0)
+            acc1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d4), spread_half(sv, 6u64, 7u64), acc1)
+        }
+    }
+    let s01 = (acc0 + acc1)
+    let b32 = (bias * std.simd.f32x8.splat(32.0))
+    std.simd.f32x8.reduce_add((s01 - b32))
+}
+
+pub fn dot_q4_k(row: [u8], x: [f32]) -> f32 {
+    let act = quantize_act(x)
+    dot_q4_k_act(row, act)
+}
+
+pub fn dot_q5_k(row: [u8], x: [f32]) -> f32 {
+    let act = quantize_act(x)
+    dot_q5_k_act(row, act)
+}
+
+pub fn dot_q8_0(row: [u8], x: [f32]) -> f32 {
+    let act = quantize_act(x)
+    dot_q8_0_act(row, act)
+}
+
+pub fn dot_iq4_xs(row: [u8], x: [f32]) -> f32 {
+    let act = quantize_act(x)
+    dot_iq4_xs_act(row, act)
+}
+
+pub fn dot_q6_k(row: [u8], x: [f32]) -> f32 {
+    let act = quantize_act(x)
+    dot_q6_k_act(row, act)
+}
+
+pub fn matvec_q4_k_act(w: [u8], nrows: u64, act: Act, mut y: [f32]) {
+    let nb = act.d.len()
+    let rb = nb * BLOCK_Q4_K
+    for n in 0..nrows {
+        y[n] = dot_q4_k_act(w[n * rb .. n * rb + rb], act)
+    }
+}
+
+pub fn matvec_q5_k_act(w: [u8], nrows: u64, act: Act, mut y: [f32]) {
+    let nb = act.d.len()
+    let row_bytes = nb * BLOCK_Q5_K
+    for n in 0..nrows {
+        y[n] = dot_q5_k_act(w[n * row_bytes .. n * row_bytes + row_bytes], act)
+    }
+}
+
+pub fn matvec_q8_0_act(w: [u8], nrows: u64, act: Act, mut y: [f32]) {
+    let nb = act.d.len()
+    let row_bytes = nb * (QK_K / QK8_0) * BLOCK_Q8_0
+    for n in 0..nrows {
+        y[n] = dot_q8_0_act(w[n * row_bytes .. n * row_bytes + row_bytes], act)
+    }
+}
+
+pub fn matvec_iq4_xs_act(w: [u8], nrows: u64, act: Act, mut y: [f32]) {
+    let nb = act.d.len()
+    let row_bytes = nb * BLOCK_IQ4_XS
+    for n in 0..nrows {
+        y[n] = dot_iq4_xs_act(w[n * row_bytes .. n * row_bytes + row_bytes], act)
+    }
+}
+
+pub fn matvec_q6_k_act(w: [u8], nrows: u64, act: Act, mut y: [f32]) {
+    let nb = act.d.len()
+    let row_bytes = nb * BLOCK_Q6_K
+    for n in 0..nrows {
+        y[n] = dot_q6_k_act(w[n * row_bytes .. n * row_bytes + row_bytes], act)
+    }
+}
+
+pub fn matvec_q4_k(w: [u8], nrows: u64, x: [f32], mut y: [f32]) {
+    let act = quantize_act(x)
+    matvec_q4_k_act(w, nrows, act, mut y)
+}
+
+pub fn matvec_q5_k(w: [u8], nrows: u64, x: [f32], mut y: [f32]) {
+    let act = quantize_act(x)
+    matvec_q5_k_act(w, nrows, act, mut y)
+}
+
+pub fn matvec_q8_0(w: [u8], nrows: u64, x: [f32], mut y: [f32]) {
+    let act = quantize_act(x)
+    matvec_q8_0_act(w, nrows, act, mut y)
+}
+
+pub fn matvec_iq4_xs(w: [u8], nrows: u64, x: [f32], mut y: [f32]) {
+    let act = quantize_act(x)
+    matvec_iq4_xs_act(w, nrows, act, mut y)
+}
+
+pub fn matvec_q6_k(w: [u8], nrows: u64, x: [f32], mut y: [f32]) {
+    let act = quantize_act(x)
+    matvec_q6_k_act(w, nrows, act, mut y)
+}
+
+pub fn matvec_mul_rows(kind: u32, w: [u8], nrows: u64, acts: ActMul, ids: [u64], nv: u64, mut y: [f32]) -> bool {
+    let nb: u64 = acts.nb
+    if nv == 0u64 || nv > 8u64 || ids.len() < nv {
+        return false
+    }
+    if kind == GGML_Q4_K {
+        let rb: u64 = nb * BLOCK_Q4_K
+        if nv == 8u64 {
+            for n in 0..nrows {
+                let row: [u8] = w[n * rb .. n * rb + rb]
+                let (r0, r1, r2, r3, r4, r5, r6, r7) = dot_q4_k_act8(row, acts, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7])
+                let o: u64 = n * 8u64
+                y[o + 0u64] = r0
+                y[o + 1u64] = r1
+                y[o + 2u64] = r2
+                y[o + 3u64] = r3
+                y[o + 4u64] = r4
+                y[o + 5u64] = r5
+                y[o + 6u64] = r6
+                y[o + 7u64] = r7
+            }
+            return true
+        } else if nv > 4u64 {
+            let k5: u64 = if nv > 5u64 { 5u64 } else { 0u64 }
+            let k6: u64 = if nv > 6u64 { 6u64 } else { 0u64 }
+            let k7: u64 = if nv > 7u64 { 7u64 } else { 0u64 }
+            for n in 0..nrows {
+                let row: [u8] = w[n * rb .. n * rb + rb]
+                let (r0, r1, r2, r3, r4, r5, r6, r7) = dot_q4_k_act8(row, acts, ids[0], ids[1], ids[2], ids[3], ids[4], ids[k5], ids[k6], ids[k7])
+                let rs: [f32; 8] = [r0, r1, r2, r3, r4, r5, r6, r7]
+                let o: u64 = n * nv
+                for s in 0..nv {
+                    y[o + s] = rs[s]
+                }
+            }
+            return true
+        } else if nv == 4u64 {
+            for n in 0..nrows {
+                let row: [u8] = w[n * rb .. n * rb + rb]
+                let (r0, r1, r2, r3) = dot_q4_k_act4(row, acts, ids[0], ids[1], ids[2], ids[3])
+                let o: u64 = n * 4u64
+                y[o] = r0
+                y[o + 1u64] = r1
+                y[o + 2u64] = r2
+                y[o + 3u64] = r3
+            }
+            return true
+        } else if nv == 3u64 {
+            for n in 0..nrows {
+                let row: [u8] = w[n * rb .. n * rb + rb]
+                let (r0, r1, r2, _r3) = dot_q4_k_act4(row, acts, ids[0], ids[1], ids[2], ids[2])
+                let o: u64 = n * 3u64
+                y[o] = r0
+                y[o + 1u64] = r1
+                y[o + 2u64] = r2
+            }
+            return true
+        } else if nv == 2u64 {
+            for n in 0..nrows {
+                let row: [u8] = w[n * rb .. n * rb + rb]
+                let (r0, r1) = dot_q4_k_act2(row, acts, ids[0], ids[1])
+                let o: u64 = n * 2u64
+                y[o] = r0
+                y[o + 1u64] = r1
+            }
+            return true
+        }
+        return false
+    }
+    if kind == GGML_IQ4_XS {
+        let rb: u64 = nb * BLOCK_IQ4_XS
+        if nv == 8u64 {
+            for n in 0..nrows {
+                let row: [u8] = w[n * rb .. n * rb + rb]
+                let (r0, r1, r2, r3, r4, r5, r6, r7) = dot_iq4_xs_act8(row, acts, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7])
+                let o: u64 = n * 8u64
+                y[o + 0u64] = r0
+                y[o + 1u64] = r1
+                y[o + 2u64] = r2
+                y[o + 3u64] = r3
+                y[o + 4u64] = r4
+                y[o + 5u64] = r5
+                y[o + 6u64] = r6
+                y[o + 7u64] = r7
+            }
+            return true
+        } else if nv > 4u64 {
+            let k5: u64 = if nv > 5u64 { 5u64 } else { 0u64 }
+            let k6: u64 = if nv > 6u64 { 6u64 } else { 0u64 }
+            let k7: u64 = if nv > 7u64 { 7u64 } else { 0u64 }
+            for n in 0..nrows {
+                let row: [u8] = w[n * rb .. n * rb + rb]
+                let (r0, r1, r2, r3, r4, r5, r6, r7) = dot_iq4_xs_act8(row, acts, ids[0], ids[1], ids[2], ids[3], ids[4], ids[k5], ids[k6], ids[k7])
+                let rs: [f32; 8] = [r0, r1, r2, r3, r4, r5, r6, r7]
+                let o: u64 = n * nv
+                for s in 0..nv {
+                    y[o + s] = rs[s]
+                }
+            }
+            return true
+        } else if nv == 4u64 {
+            for n in 0..nrows {
+                let row: [u8] = w[n * rb .. n * rb + rb]
+                let (r0, r1, r2, r3) = dot_iq4_xs_act4(row, acts, ids[0], ids[1], ids[2], ids[3])
+                let o: u64 = n * 4u64
+                y[o] = r0
+                y[o + 1u64] = r1
+                y[o + 2u64] = r2
+                y[o + 3u64] = r3
+            }
+            return true
+        } else if nv == 3u64 {
+            for n in 0..nrows {
+                let row: [u8] = w[n * rb .. n * rb + rb]
+                let (r0, r1, r2, _r3) = dot_iq4_xs_act4(row, acts, ids[0], ids[1], ids[2], ids[2])
+                let o: u64 = n * 3u64
+                y[o] = r0
+                y[o + 1u64] = r1
+                y[o + 2u64] = r2
+            }
+            return true
+        } else if nv == 2u64 {
+            for n in 0..nrows {
+                let row: [u8] = w[n * rb .. n * rb + rb]
+                let (r0, r1) = dot_iq4_xs_act2(row, acts, ids[0], ids[1])
+                let o: u64 = n * 2u64
+                y[o] = r0
+                y[o + 1u64] = r1
+            }
+            return true
+        }
+        return false
+    }
+    false
+}
+
+pub fn matvec_act(kind: u32, w: [u8], nrows: u64, act: Act, mut y: [f32]) -> bool {
+    if kind == GGML_Q4_K {
+        matvec_q4_k_act(w, nrows, act, mut y)
+        true
+    } else if kind == GGML_Q5_K {
+        matvec_q5_k_act(w, nrows, act, mut y)
+        true
+    } else if kind == GGML_Q6_K {
+        matvec_q6_k_act(w, nrows, act, mut y)
+        true
+    } else if kind == GGML_Q8_0 {
+        matvec_q8_0_act(w, nrows, act, mut y)
+        true
+    } else if kind == GGML_IQ4_XS {
+        matvec_iq4_xs_act(w, nrows, act, mut y)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn matvec(kind: u32, w: [u8], nrows: u64, x: [f32], mut y: [f32]) -> bool {
+    let act = quantize_act(x)
+    matvec_act(kind, w, nrows, act, mut y)
+}
+
+pub fn iq4_nl_dequant_row(row: [u8], mut out: [f32]) -> bool {
+    if out.len() % QK4_NL != 0u64 {
+        return false
+    }
+    let nblocks = out.len() / QK4_NL
+    if row.len() != nblocks * BLOCK_IQ4_NL {
+        return false
+    }
+    let vals = iq4_vals()
+    for ib in 0..nblocks {
+        let off = ib * BLOCK_IQ4_NL
+        let d = f16_at(row, off)
+        let o = ib * QK4_NL
+        for i in 0..16u64 {
+            let qb = row[off + 2u64 + i]
+            out[o + i] = d * vals[(qb & 15u8).to_u64()].to_f32()
+            out[o + i + 16u64] = d * vals[(qb >> 4u8).to_u64()].to_f32()
+        }
+    }
+    true
+}
+
+pub fn iq4_nl_gather(table: [u8], row_ids: [u64], mut out: [f32]) -> bool {
+    let nrows = table.len() / IQ4_NL_ROW_BYTES
+    if out.len() != row_ids.len() * IQ4_NL_ROW_ELEMS {
+        return false
+    }
+    for i in 0..row_ids.len() {
+        let id = row_ids[i]
+        if id >= nrows {
+            return false
+        }
+        let off = id * IQ4_NL_ROW_BYTES
+        let o = i * IQ4_NL_ROW_ELEMS
+        let ok = iq4_nl_dequant_row(table[off .. off + IQ4_NL_ROW_BYTES], mut out[o .. o + IQ4_NL_ROW_ELEMS])
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+@inline(always)
+fn gdn_exp8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let lo = std.simd.f32x8.splat(-16.0)
+    let hi = std.simd.f32x8.splat(16.0)
+    let zx = std.simd.f32x8.select(x > lo, x, lo)
+    let z = std.simd.f32x8.select(zx < hi, zx, hi)
+    let y = (z * std.simd.f32x8.splat(0.03125))
+    let p0 = std.simd.f32x8.splat(2.48015873015873e-5)
+    let p1 = std.simd.f32x8.fma(p0, y, std.simd.f32x8.splat(1.984126984126984e-4))
+    let p2 = std.simd.f32x8.fma(p1, y, std.simd.f32x8.splat(1.388888888888889e-3))
+    let p3 = std.simd.f32x8.fma(p2, y, std.simd.f32x8.splat(8.333333333333333e-3))
+    let p4 = std.simd.f32x8.fma(p3, y, std.simd.f32x8.splat(4.166666666666667e-2))
+    let p5 = std.simd.f32x8.fma(p4, y, std.simd.f32x8.splat(1.666666666666667e-1))
+    let p6 = std.simd.f32x8.fma(p5, y, std.simd.f32x8.splat(0.5))
+    let p7 = std.simd.f32x8.fma(p6, y, std.simd.f32x8.splat(1.0))
+    let p8 = std.simd.f32x8.fma(p7, y, std.simd.f32x8.splat(1.0))
+    let q1 = (p8 * p8)
+    let q2 = (q1 * q1)
+    let q3 = (q2 * q2)
+    let q4 = (q3 * q3)
+    (q4 * q4)
+}
+
+@inline(always)
+fn gdn_sigmoid8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let e = gdn_exp8((-x))
+    (one / (one + e))
+}
+
+pub fn gdn_conv4_silu_hist(mut hist: [f32], x: [f32], wt: [f32], channels: u64, mut out: [f32]) {
+    let one = std.simd.f32x8.splat(1.0)
+    let c: u64 = 0u64
+    while c + 8u64 <= channels {
+        let d1: u64 = channels + c
+        let d2: u64 = 2u64 * channels + c
+        let d3: u64 = 3u64 * channels + c
+        let h0 = std.simd.f32x8.load_slice(hist, c)
+        let h1 = std.simd.f32x8.load_slice(hist, d1)
+        let h2 = std.simd.f32x8.load_slice(hist, d2)
+        let xv = std.simd.f32x8.load_slice(x, c)
+        let w0 = std.simd.f32x8.load_slice(wt, c)
+        let w1 = std.simd.f32x8.load_slice(wt, d1)
+        let w2 = std.simd.f32x8.load_slice(wt, d2)
+        let w3 = std.simd.f32x8.load_slice(wt, d3)
+        let s01 = ((w0 * h0) + (w1 * h1))
+        let s012 = (s01 + (w2 * h2))
+        let acc = (s012 + (w3 * xv))
+        let e = gdn_exp8((-acc))
+        let s = (acc / (one + e))
+        std.simd.f32x8.store_slice(s, mut out, c)
+        std.simd.f32x8.store_slice(h1, mut hist, c)
+        std.simd.f32x8.store_slice(h2, mut hist, d1)
+        std.simd.f32x8.store_slice(xv, mut hist, d2)
+        c += 8u64
+    }
+    while c < channels {
+        let v: f32 = wt[c] * hist[c] + wt[channels + c] * hist[channels + c] + wt[2u64 * channels + c] * hist[2u64 * channels + c] + wt[3u64 * channels + c] * x[c]
+        out[c] = silu(v)
+        hist[c] = hist[channels + c]
+        hist[channels + c] = hist[2u64 * channels + c]
+        hist[2u64 * channels + c] = x[c]
+        c += 1u64
+    }
+}
+
+pub fn gdn_qk_l2norm(x: [f32], eps: f32, nrows: u64, hd: u64, mut out: [f32]) {
+    let nf: f32 = hd.to_f32()
+    let sc: f32 = 1.0 / nf.sqrt()
+    for r in 0..nrows {
+        let off: u64 = r * hd
+        let ss0: f64 = 0.0
+        let ss1: f64 = 0.0
+        let ss2: f64 = 0.0
+        let ss3: f64 = 0.0
+        let k: u64 = 0u64
+        while k + 4u64 <= hd {
+            let a0: f32 = x[off + k]
+            let a1: f32 = x[off + k + 1u64]
+            let a2: f32 = x[off + k + 2u64]
+            let a3: f32 = x[off + k + 3u64]
+            ss0 += (a0 * a0).to_f64()
+            ss1 += (a1 * a1).to_f64()
+            ss2 += (a2 * a2).to_f64()
+            ss3 += (a3 * a3).to_f64()
+            k += 4u64
+        }
+        let ss: f64 = (ss0 + ss1) + (ss2 + ss3)
+        while k < hd {
+            let ax: f32 = x[off + k]
+            ss += (ax * ax).to_f64()
+            k += 1u64
+        }
+        let mean: f32 = (ss / hd.to_f64()).to_f32()
+        let rr: f32 = 1.0 / (mean + eps / nf).sqrt()
+        let rv = std.simd.f32x8.splat(rr)
+        let sv = std.simd.f32x8.splat(sc)
+        let j: u64 = 0u64
+        while j + 8u64 <= hd {
+            let v = std.simd.f32x8.load_slice(x, off + j)
+            let t = (v * rv)
+            let o = (t * sv)
+            std.simd.f32x8.store_slice(o, mut out, off + j)
+            j += 8u64
+        }
+        while j < hd {
+            out[off + j] = (x[off + j] * rr) * sc
+            j += 1u64
+        }
+    }
+}
+
+pub fn gdn_gate_rows(x: [f32], w: [f32], z: [f32], eps: f32, nrows: u64, hd: u64, mut out: [f32]) {
+    for r in 0..nrows {
+        let off: u64 = r * hd
+        let ss0: f64 = 0.0
+        let ss1: f64 = 0.0
+        let ss2: f64 = 0.0
+        let ss3: f64 = 0.0
+        let k: u64 = 0u64
+        while k + 4u64 <= hd {
+            let a0: f32 = x[off + k]
+            let a1: f32 = x[off + k + 1u64]
+            let a2: f32 = x[off + k + 2u64]
+            let a3: f32 = x[off + k + 3u64]
+            ss0 += (a0 * a0).to_f64()
+            ss1 += (a1 * a1).to_f64()
+            ss2 += (a2 * a2).to_f64()
+            ss3 += (a3 * a3).to_f64()
+            k += 4u64
+        }
+        let ss: f64 = (ss0 + ss1) + (ss2 + ss3)
+        while k < hd {
+            let ax: f32 = x[off + k]
+            ss += (ax * ax).to_f64()
+            k += 1u64
+        }
+        let mean: f32 = (ss / hd.to_f64()).to_f32()
+        let rr: f32 = 1.0 / (mean + eps).sqrt()
+        let rv = std.simd.f32x8.splat(rr)
+        let j: u64 = 0u64
+        while j + 8u64 <= hd {
+            let v = std.simd.f32x8.load_slice(x, off + j)
+            let wv = std.simd.f32x8.load_slice(w, j)
+            let zz = std.simd.f32x8.load_slice(z, off + j)
+            let t = (v * rv)
+            let n = (t * wv)
+            let o = (n * gdn_sigmoid8(zz))
+            std.simd.f32x8.store_slice(o, mut out, off + j)
+            j += 8u64
+        }
+        while j < hd {
+            out[off + j] = ((x[off + j] * rr) * w[j]) * sigmoid(z[off + j])
+            j += 1u64
+        }
+    }
+}

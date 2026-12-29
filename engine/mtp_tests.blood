@@ -1,0 +1,144 @@
+namespace qwen4blood
+
+priv fn mtp_tests_model_dir() -> str needs { std.sys.Env } {
+    let home: str = std.os.env("HOME") ?? "."
+    let dir: str = std.os.env("Q4B_MODEL_DIR") ?? "$home/models/qwen4/UD-IQ4_XS"
+    if dir.is_empty() { "$home/models/qwen4/UD-IQ4_XS" } else { dir }
+}
+
+@derive(Copy)
+priv struct Cmp {
+    cos: f32,
+    rmse: f32,
+    max_abs: f32,
+    max_got: f32,
+    max_ref: f32,
+    arg_got: u32,
+    arg_ref: u32,
+}
+
+priv fn cmp_f32(raw: [u8], got: [f32]) -> Cmp {
+    let n: u64 = raw.len() / 4
+    if n > got.len() { n = got.len() }
+    let dot: f32 = 0.0
+    let na: f32 = 0.0
+    let nb: f32 = 0.0
+    let sum_sq: f32 = 0.0
+    let max_abs: f32 = 0.0
+    let max_got: f32 = -1.0e30
+    let max_ref: f32 = -1.0e30
+    let arg_got: u32 = 0
+    let arg_ref: u32 = 0
+    for i in 0..n {
+        let rv: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+        let gv: f32 = got[i]
+        let d: f32 = (rv - gv).abs()
+        if d > max_abs { max_abs = d }
+        sum_sq += d * d
+        dot += rv * gv
+        na += rv * rv
+        nb += gv * gv
+        if rv > max_ref { max_ref = rv; arg_ref = i.to_u32() }
+        if gv > max_got { max_got = gv; arg_got = i.to_u32() }
+    }
+    let den: f32 = (na * nb).sqrt()
+    let cos: f32 = if den > 0.0 { dot / den } else { 0.0 }
+    let rmse: f32 = (sum_sq / n.to_f32()).sqrt()
+    Cmp { cos: cos, rmse: rmse, max_abs: max_abs, max_got: max_got, max_ref: max_ref, arg_got: arg_got, arg_ref: arg_ref }
+}
+
+test "mtp state snapshot restores kv and pool lengths" {
+    let cfg: HParams = HParams {}
+    let ms: MtpState = mtp_state_new(cfg)
+    assert ms.h_out.len() == 8192
+    assert ms.st.idx_raw.len() == 5120
+    for i in 0..8u64 { ms.st.kv.push(i.to_f32()) }
+    for i in 0..4u64 { ms.st.idx_pool.push(i.to_f32()) }
+    ms.st.idx_raw[3] = 7.0
+    let snap: MtpSnap = mtp_snapshot(ms)
+    for i in 0..6u64 { ms.st.kv.push(99.0) }
+    for i in 0..4u64 { ms.st.idx_pool.push(55.0) }
+    ms.st.idx_raw[3] = 1.0
+    mtp_restore(mut ms, snap)
+    assert ms.st.kv.len() == 8
+    assert ms.st.idx_pool.len() == 4
+    assert ms.st.idx_raw[3] == 7.0
+    assert ms.st.kv[7] == 7.0
+}
+
+test "mtp speculative decode matches greedy oracle on cpu path" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = mtp_tests_model_dir()
+        let tokp: str = "$dir/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+        if std.sys.Fs.exists(dir)? {
+            let tk: Tokenizer = Tokenizer.load_file(tokp)?
+            let m4: Model4 = load(dir)?
+            let cfg: HParams = m4.cfg
+            let res: MtpResult = generate_mtp(m4, cfg, tk, "The capital of France is", 6u64, SampleConfig {}, 2u64)
+            let Model4 { store: store, cfg: _, gpu: _ } = move m4
+            close(move store)
+            assert res.tokens.len() == 6
+            assert res.tokens[0] == 11751u32
+            assert res.tokens[1] == 13u32
+            assert res.tokens[2] == 561u32
+            assert res.tokens[3] == 6511u32
+            assert res.tokens[4] == 314u32
+            assert res.tokens[5] == 9564u32
+            assert res.rounds >= 1
+            assert res.accepted >= 1
+            assert res.drafted >= res.accepted
+        }
+    }
+}
+
+test "mtp block 40 matches llama.cpp mtp oracle" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = mtp_tests_model_dir()
+        if std.sys.Fs.exists(dir)? {
+            let hfix: Vec<u8> = std.sys.Fs.read("../tests/ref/mtp_prompt.h.f32")?
+            let lfix: Vec<u8> = std.sys.Fs.read("../tests/ref/mtp_prompt.logits.f32")?
+            let mfix: Vec<u8> = std.sys.Fs.read("../tests/ref/mtp_prompt.mtph.f32")?
+            let l2fix: Vec<u8> = std.sys.Fs.read("../tests/ref/mtp_prompt.logits2.f32")?
+            let m4: Model4 = load(dir)?
+            let cfg: HParams = m4.cfg
+            let hcd: u64 = cfg.n_hc_dim().to_u64()
+            let prompt: [u32] = [760u32, 6511u32, 314u32, 9338u32, 369u32]
+            let st: State = state_new(cfg)
+            let h_rows: Vec<f32> = Vec.with_capacity(5 * hcd)
+            let logits = Vec.filled<f32>(cfg.n_vocab.to_u64(), 0.0)
+            for i in 0..5 {
+                let l: Vec<f32> = forward_token(m4, mut st, prompt[i])
+                logits = l
+                for j in 0..hcd { h_rows.push(st.h_last[j]) }
+            }
+            let first: u32 = argmax(logits.view_of())
+            assert first == 11751u32
+            let ch: Cmp = cmp_f32(hfix, st.h_last.view_of())
+            assert ch.cos > 0.98
+            assert ch.rmse < 0.2
+            let ms: MtpState = mtp_state_new(cfg)
+            let scratch = Vec.filled<f32>(cfg.n_vocab.to_u64(), 0.0)
+            let zero_h = Vec.filled<f32>(hcd, 0.0)
+            for i in 0..5 {
+                let hp: [f32] = if i == 0 { zero_h.view_of() } else { h_rows[(i - 1) * hcd .. i * hcd] }
+                mtp_forward(m4, cfg, mut ms, prompt[i], hp, i.to_u32(), mut scratch)
+            }
+            let hlast: [f32] = h_rows[4 * hcd .. 5 * hcd]
+            mtp_forward(m4, cfg, mut ms, first, hlast, 5u32, mut scratch)
+            let d0: u32 = argmax(scratch.view_of())
+            let c1: Cmp = cmp_f32(lfix, scratch.view_of())
+            let cm: Cmp = cmp_f32(mfix, ms.h_out.view_of())
+            let h2 = Vec.filled<f32>(hcd, 0.0)
+            for j in 0..hcd { h2[j] = ms.h_out[j] }
+            mtp_forward(m4, cfg, mut ms, d0, h2, 6u32, mut scratch)
+            let c2: Cmp = cmp_f32(l2fix, scratch.view_of())
+            let Model4 { store: store, cfg: _, gpu: _ } = move m4
+            close(move store)
+            assert c1.cos > 0.98
+            assert c1.arg_got == c1.arg_ref
+            assert (c1.max_got - c1.max_ref).abs() < 1.5
+            assert cm.cos > 0.98
+            assert c2.cos > 0.97
+        }
+    }
+}

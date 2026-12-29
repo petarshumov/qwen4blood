@@ -1,0 +1,575 @@
+namespace qwen4blood
+
+pub const MODEL_ID: str = "qwen4-35b-a3b"
+
+@derive(std.Json)
+pub struct ChatMessage {
+    pub role: str = "user",
+    pub content: str = "",
+}
+
+@derive(std.Json)
+pub struct TokenizeRequest {
+    pub content: str = "",
+    pub text: str = "",
+}
+
+@derive(std.Json)
+pub struct TokenizeResponse {
+    pub tokens: Vec<u32>,
+}
+
+@derive(std.Json)
+pub struct ErrorDetail {
+    pub message: str,
+    @std.Json(rename: "type") pub kind: str,
+    pub param: Option<str>,
+    pub code: str,
+}
+
+@derive(std.Json)
+pub struct ErrorEnvelope {
+    pub error: ErrorDetail,
+}
+
+@derive(std.Json)
+pub struct HealthResponse {
+    pub status: str,
+}
+
+@derive(std.Json)
+pub struct ModelInfo {
+    pub id: str,
+    pub object: str,
+    pub created: u64,
+    pub owned_by: str,
+}
+
+@derive(std.Json)
+pub struct ModelList {
+    pub object: str,
+    pub data: Vec<ModelInfo>,
+}
+
+@derive(std.Json)
+pub struct CompletionRequest {
+    pub model: str = "",
+    pub prompt: str = "",
+    pub max_tokens: u64 = 128,
+    pub temperature: f32 = 1.0,
+    pub top_k: u64 = 0,
+    pub top_p: f32 = 1.0,
+    pub min_p: f32 = 0.0,
+    pub seed: u64 = 0,
+    pub stream: bool = false,
+}
+
+@derive(std.Json)
+pub struct ChatCompletionRequest {
+    pub model: str = "",
+    pub messages: Vec<ChatMessage> = [],
+    pub max_tokens: u64 = 128,
+    pub temperature: f32 = 1.0,
+    pub top_k: u64 = 0,
+    pub top_p: f32 = 1.0,
+    pub min_p: f32 = 0.0,
+    pub seed: u64 = 0,
+    pub stream: bool = false,
+}
+
+@derive(std.Json, Copy)
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+@derive(std.Json)
+pub struct CompletionChoice {
+    pub text: str,
+    pub index: u64,
+    pub logprobs: Option<str>,
+    pub finish_reason: str,
+}
+
+@derive(std.Json)
+pub struct CompletionResponse {
+    pub id: str,
+    pub object: str,
+    pub created: u64,
+    pub model: str,
+    pub choices: Vec<CompletionChoice>,
+    pub usage: Usage,
+}
+
+@derive(std.Json)
+pub struct ChatChoice {
+    pub index: u64,
+    pub message: ChatMessage,
+    pub finish_reason: str,
+}
+
+@derive(std.Json)
+pub struct ChatCompletionResponse {
+    pub id: str,
+    pub object: str,
+    pub created: u64,
+    pub model: str,
+    pub choices: Vec<ChatChoice>,
+    pub usage: Usage,
+}
+
+pub struct GenRequest {
+    pub prompt: str,
+    pub max_tokens: u64,
+    pub greedy: bool,
+    pub temperature: f32,
+    pub top_k: u64,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub seed: u64,
+    pub stop_eos: bool,
+}
+
+pub struct GenResult {
+    pub text: str,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub finish_reason: str,
+}
+
+pub service Engine {
+    fn tokenize(text: str) -> Vec<u32>
+    fn decode(ids: [u32]) -> str
+    fn chat_prompt(messages: [ChatMessage]) -> str
+    fn complete(req: GenRequest) -> GenResult
+}
+
+priv fn error_response(status: u16, message: str, kind: str, move param: Option<str>, code: str) -> http.Response {
+    http.Response.json(status, ErrorEnvelope {
+        error: ErrorDetail {
+            message: message.clone(),
+            kind: kind.clone(),
+            param: param,
+            code: code.clone(),
+        },
+    })
+}
+
+priv fn bad_request(message: str) -> http.Response {
+    error_response(400u16, message, "invalid_request_error", Option.None, "invalid_json")
+}
+
+priv fn bad_param(message: str, param: str, code: str) -> http.Response {
+    error_response(400u16, message, "invalid_request_error", Option.Some(param.clone()), code)
+}
+
+priv fn reject_stream() -> http.Response {
+    bad_param("streaming is not supported; set stream to false", "stream", "unsupported_parameter")
+}
+
+priv fn sampling_error(temperature: f32, top_p: f32, min_p: f32) -> Option<http.Response> {
+    if temperature < 0.0 {
+        return .Some(bad_param("temperature must be >= 0", "temperature", "invalid_value"))
+    }
+    if top_p < 0.0 || top_p > 1.0 {
+        return .Some(bad_param("top_p must be in [0, 1]", "top_p", "invalid_value"))
+    }
+    if min_p < 0.0 || min_p > 1.0 {
+        return .Some(bad_param("min_p must be in [0, 1]", "min_p", "invalid_value"))
+    }
+    Option.None
+}
+
+priv fn max_tokens_error(max_tokens: u64) -> Option<http.Response> {
+    if max_tokens == 0u64 {
+        return .Some(bad_param("max_tokens must be > 0", "max_tokens", "invalid_value"))
+    }
+    Option.None
+}
+
+priv fn parse_body<T: std.Json>(req: http.Request) -> Result<T, http.Response> {
+    match (try std.json.decode_bytes<T>(req.body_bytes())) {
+        .Ok(value) => .Ok(move value),
+        .Err(_) => .Err(bad_request("invalid JSON request body")),
+    }
+}
+
+priv fn handle_tokenize(req: http.Request) -> http.Response needs { Engine } {
+    let body: TokenizeRequest = match parse_body<TokenizeRequest>(req) {
+        .Ok(v) => move v,
+        .Err(res) => return res,
+    }
+    let text: str = if !body.content.is_empty() { body.content.clone() } else { body.text.clone() }
+    let tokens: Vec<u32> = Engine.tokenize(text)
+    http.Response.json(200u16, TokenizeResponse { tokens: tokens })
+}
+
+priv fn handle_completions(req: http.Request, counter: std.sync.Atomic<u64>) -> http.Response needs { Engine } {
+    let body: CompletionRequest = match parse_body<CompletionRequest>(req) {
+        .Ok(v) => move v,
+        .Err(res) => return res,
+    }
+    if body.stream {
+        return reject_stream()
+    }
+    if sampling_error(body.temperature, body.top_p, body.min_p) is .Some(res) {
+        return res
+    }
+    if body.prompt.is_empty() {
+        return bad_param("prompt must not be empty", "prompt", "invalid_value")
+    }
+    if max_tokens_error(body.max_tokens) is .Some(res) {
+        return res
+    }
+    let prompt: str = body.prompt.clone()
+    let model_name: str = if body.model.is_empty() { MODEL_ID.clone() } else { body.model.clone() }
+    let greedy: bool = !(body.temperature > 0.0)
+    let result: GenResult = Engine.complete(GenRequest {
+        prompt: prompt,
+        max_tokens: body.max_tokens,
+        greedy: greedy,
+        temperature: body.temperature,
+        top_k: body.top_k,
+        top_p: body.top_p,
+        min_p: body.min_p,
+        seed: body.seed,
+        stop_eos: true,
+    })
+    let text: str = result.text
+    let finish: str = result.finish_reason
+    let prompt_tokens: u64 = result.prompt_tokens
+    let completion_tokens: u64 = result.completion_tokens
+    let n: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    let id: str = "cmpl-"
+    id.push_u64(n)
+    let choices: Vec<CompletionChoice> = Vec.new()
+    choices.push(CompletionChoice { text: text, index: 0, logprobs: Option.None, finish_reason: finish })
+    http.Response.json(200u16, CompletionResponse {
+        id: id,
+        object: "text_completion",
+        created: 0,
+        model: model_name,
+        choices: choices,
+        usage: Usage { prompt_tokens: prompt_tokens, completion_tokens: completion_tokens, total_tokens: prompt_tokens + completion_tokens },
+    })
+}
+
+priv fn handle_chat(req: http.Request, counter: std.sync.Atomic<u64>) -> http.Response needs { Engine } {
+    let body: ChatCompletionRequest = match parse_body<ChatCompletionRequest>(req) {
+        .Ok(v) => move v,
+        .Err(res) => return res,
+    }
+    if body.stream {
+        return reject_stream()
+    }
+    if sampling_error(body.temperature, body.top_p, body.min_p) is .Some(res) {
+        return res
+    }
+    if body.messages.len() == 0u64 {
+        return bad_param("messages must not be empty", "messages", "invalid_value")
+    }
+    if max_tokens_error(body.max_tokens) is .Some(res) {
+        return res
+    }
+    let prompt: str = Engine.chat_prompt(body.messages)
+    if prompt.is_empty() {
+        return bad_param("messages could not be rendered to a prompt", "messages", "invalid_value")
+    }
+    let model_name: str = if body.model.is_empty() { MODEL_ID.clone() } else { body.model.clone() }
+    let greedy: bool = !(body.temperature > 0.0)
+    let result: GenResult = Engine.complete(GenRequest {
+        prompt: prompt,
+        max_tokens: body.max_tokens,
+        greedy: greedy,
+        temperature: body.temperature,
+        top_k: body.top_k,
+        top_p: body.top_p,
+        min_p: body.min_p,
+        seed: body.seed,
+        stop_eos: true,
+    })
+    let text: str = result.text
+    let finish: str = result.finish_reason
+    let prompt_tokens: u64 = result.prompt_tokens
+    let completion_tokens: u64 = result.completion_tokens
+    let n: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    let id: str = "chatcmpl-"
+    id.push_u64(n)
+    let choices: Vec<ChatChoice> = Vec.new()
+    choices.push(ChatChoice {
+        index: 0,
+        message: ChatMessage { role: "assistant", content: text },
+        finish_reason: finish,
+    })
+    http.Response.json(200u16, ChatCompletionResponse {
+        id: id,
+        object: "chat.completion",
+        created: 0,
+        model: model_name,
+        choices: choices,
+        usage: Usage { prompt_tokens: prompt_tokens, completion_tokens: completion_tokens, total_tokens: prompt_tokens + completion_tokens },
+    })
+}
+
+pub layer ServerApp: http.App needs { Engine } {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", 1u32)?
+        b.add(http.Method.Get, "/v1/models", 2u32)?
+        b.add(http.Method.Post, "/tokenize", 3u32)?
+        b.add(http.Method.Post, "/v1/completions", 4u32)?
+        b.add(http.Method.Post, "/v1/chat/completions", 5u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            1u32 => http.Response.json(200u16, HealthResponse { status: "ok" }),
+            2u32 => {
+                let models: Vec<ModelInfo> = Vec.new()
+                models.push(ModelInfo { id: MODEL_ID.clone(), object: "model", created: 0, owned_by: "qwen4blood" })
+                http.Response.json(200u16, ModelList { object: "list", data: models })
+            }
+            3u32 => handle_tokenize(req),
+            4u32 => handle_completions(req, counter),
+            5u32 => handle_chat(req, counter),
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+pub fn serve(port: u16) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    http.serve(port)?
+}
+
+priv layer StubEngine: Engine {
+    fn tokenize(text: str) -> Vec<u32> {
+        let out: Vec<u32> = Vec.new()
+        for i in 0..text.len() {
+            out.push(65u32 + (i % 26u64).to_u32())
+        }
+        out
+    }
+
+    fn decode(_ids: [u32]) -> str {
+        "decoded"
+    }
+
+    fn chat_prompt(messages: [ChatMessage]) -> str {
+        let out: str = ""
+        for m in messages {
+            out.push(m.role)
+            out.push(":")
+            out.push(m.content)
+            out.push("|")
+        }
+        out
+    }
+
+    fn complete(req: GenRequest) -> GenResult {
+        let text: str = "stub:"
+        text.push(req.prompt)
+        GenResult {
+            text: text,
+            prompt_tokens: req.prompt.len(),
+            completion_tokens: 1,
+            finish_reason: "stop",
+        }
+    }
+}
+
+test "health and models endpoints return OpenAI-shaped JSON" {
+    provide { StubEngine, ServerApp } {
+        let health: http.Response = http.call(http.Method.Get, "/health")
+        assert health.status == 200u16
+        assert health.content_type == "application/json"
+        let health_text: str = std.text.from_utf8_slice(health.body.as_bytes())?
+        let h: HealthResponse = std.json.decode<HealthResponse>(health_text)?
+        assert h.status == "ok"
+
+        let models: http.Response = http.call(http.Method.Get, "/v1/models")
+        assert models.status == 200u16
+        let models_text: str = std.text.from_utf8_slice(models.body.as_bytes())?
+        let ml: ModelList = std.json.decode<ModelList>(models_text)?
+        assert ml.object == "list"
+        assert ml.data.len() == 1
+        assert ml.data[0].id == MODEL_ID
+        assert ml.data[0].object == "model"
+        assert ml.data[0].owned_by == "qwen4blood"
+    }
+}
+
+test "tokenize endpoint returns token ids and rejects bad JSON" {
+    provide { StubEngine, ServerApp } {
+        let r: http.Response = http.call(
+            http.Method.Post,
+            "/tokenize",
+            "Content-Type: application/json\r\n",
+            "{\"content\":\"abc\"}",
+        )
+        assert r.status == 200u16
+        let text: str = std.text.from_utf8_slice(r.body.as_bytes())?
+        let t: TokenizeResponse = std.json.decode<TokenizeResponse>(text)?
+        assert t.tokens.len() == 3
+        assert t.tokens[0] == 65u32
+        assert t.tokens[1] == 66u32
+        assert t.tokens[2] == 67u32
+
+        let bad: http.Response = http.call(http.Method.Post, "/tokenize", "Content-Type: application/json\r\n", "{bad")
+        assert bad.status == 400u16
+        let bad_text: str = std.text.from_utf8_slice(bad.body.as_bytes())?
+        let err: ErrorEnvelope = std.json.decode<ErrorEnvelope>(bad_text)?
+        assert err.error.kind == "invalid_request_error"
+        assert err.error.code == "invalid_json"
+    }
+}
+
+test "completions endpoint returns OpenAI-shaped response" {
+    provide { StubEngine, ServerApp } {
+        let r: http.Response = http.call(
+            http.Method.Post,
+            "/v1/completions",
+            "Content-Type: application/json\r\n",
+            "{\"prompt\":\"hi\",\"max_tokens\":4,\"temperature\":0}",
+        )
+        assert r.status == 200u16
+        let text: str = std.text.from_utf8_slice(r.body.as_bytes())?
+        let c: CompletionResponse = std.json.decode<CompletionResponse>(text)?
+        assert c.object == "text_completion"
+        assert c.model == MODEL_ID
+        assert c.choices.len() == 1
+        assert c.choices[0].text == "stub:hi"
+        assert c.choices[0].index == 0
+        assert c.choices[0].finish_reason == "stop"
+        assert c.choices[0].logprobs.is_none()
+        assert c.usage.prompt_tokens == 2
+        assert c.usage.completion_tokens == 1
+        assert c.usage.total_tokens == 3
+    }
+}
+
+test "repeated greedy completions are deterministic and ids increment" {
+    provide { StubEngine, ServerApp } {
+        let body: str = "{\"prompt\":\"hi\",\"max_tokens\":4,\"temperature\":0}"
+        let r1: http.Response = http.call(http.Method.Post, "/v1/completions", "Content-Type: application/json\r\n", body)
+        let r2: http.Response = http.call(http.Method.Post, "/v1/completions", "Content-Type: application/json\r\n", body)
+        assert r1.status == 200u16
+        assert r2.status == 200u16
+        let t1: str = std.text.from_utf8_slice(r1.body.as_bytes())?
+        let t2: str = std.text.from_utf8_slice(r2.body.as_bytes())?
+        let c1: CompletionResponse = std.json.decode<CompletionResponse>(t1)?
+        let c2: CompletionResponse = std.json.decode<CompletionResponse>(t2)?
+        assert c1.choices.len() == 1
+        assert c2.choices.len() == 1
+        assert c1.choices[0].text == c2.choices[0].text
+        assert c1.id == "cmpl-0"
+        assert c2.id == "cmpl-1"
+        assert c1.usage.prompt_tokens == c2.usage.prompt_tokens
+        assert c1.usage.completion_tokens == c2.usage.completion_tokens
+    }
+}
+
+test "server rejects unsupported stream and invalid sampling parameters" {
+    provide { StubEngine, ServerApp } {
+        let s: http.Response = http.call(
+            http.Method.Post,
+            "/v1/completions",
+            "Content-Type: application/json\r\n",
+            "{\"prompt\":\"hi\",\"max_tokens\":4,\"temperature\":0,\"stream\":true}",
+        )
+        assert s.status == 400u16
+        let st: str = std.text.from_utf8_slice(s.body.as_bytes())?
+        let se: ErrorEnvelope = std.json.decode<ErrorEnvelope>(st)?
+        assert se.error.kind == "invalid_request_error"
+        assert se.error.code == "unsupported_parameter"
+        if se.error.param is .Some(p) {
+            assert p == "stream"
+        } else {
+            assert false
+        }
+
+        let cs: http.Response = http.call(
+            http.Method.Post,
+            "/v1/chat/completions",
+            "Content-Type: application/json\r\n",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}",
+        )
+        assert cs.status == 400u16
+        let cst: str = std.text.from_utf8_slice(cs.body.as_bytes())?
+        let cse: ErrorEnvelope = std.json.decode<ErrorEnvelope>(cst)?
+        assert cse.error.code == "unsupported_parameter"
+
+        let neg: http.Response = http.call(
+            http.Method.Post,
+            "/v1/completions",
+            "Content-Type: application/json\r\n",
+            "{\"prompt\":\"hi\",\"max_tokens\":2,\"temperature\":-1}",
+        )
+        assert neg.status == 400u16
+        let nt: str = std.text.from_utf8_slice(neg.body.as_bytes())?
+        let ne: ErrorEnvelope = std.json.decode<ErrorEnvelope>(nt)?
+        assert ne.error.code == "invalid_value"
+        if ne.error.param is .Some(p2) {
+            assert p2 == "temperature"
+        } else {
+            assert false
+        }
+
+        let badp: http.Response = http.call(
+            http.Method.Post,
+            "/v1/chat/completions",
+            "Content-Type: application/json\r\n",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0,\"top_p\":1.5}",
+        )
+        assert badp.status == 400u16
+        let bt: str = std.text.from_utf8_slice(badp.body.as_bytes())?
+        let be: ErrorEnvelope = std.json.decode<ErrorEnvelope>(bt)?
+        assert be.error.code == "invalid_value"
+        if be.error.param is .Some(p3) {
+            assert p3 == "top_p"
+        } else {
+            assert false
+        }
+
+        let wrong: http.Response = http.call(http.Method.Get, "/v1/completions")
+        assert wrong.status == 405u16
+        let malformed: http.Response = http.call(
+            http.Method.Post,
+            "/v1/chat/completions",
+            "Content-Type: application/json\r\n",
+            "{not json",
+        )
+        assert malformed.status == 400u16
+        let mt: str = std.text.from_utf8_slice(malformed.body.as_bytes())?
+        let me: ErrorEnvelope = std.json.decode<ErrorEnvelope>(mt)?
+        assert me.error.code == "invalid_json"
+    }
+}
+
+test "chat completions endpoint applies the engine chat prompt" {
+    provide { StubEngine, ServerApp } {
+        let r: http.Response = http.call(
+            http.Method.Post,
+            "/v1/chat/completions",
+            "Content-Type: application/json\r\n",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0}",
+        )
+        assert r.status == 200u16
+        let text: str = std.text.from_utf8_slice(r.body.as_bytes())?
+        let c: ChatCompletionResponse = std.json.decode<ChatCompletionResponse>(text)?
+        assert c.object == "chat.completion"
+        assert c.model == MODEL_ID
+        assert c.choices.len() == 1
+        assert c.choices[0].message.role == "assistant"
+        assert c.choices[0].message.content == "stub:user:hi|"
+        assert c.choices[0].finish_reason == "stop"
+        assert c.usage.total_tokens == c.usage.prompt_tokens + c.usage.completion_tokens
+
+        let wrong: http.Response = http.call(http.Method.Get, "/v1/chat/completions")
+        assert wrong.status == 405u16
+        let missing: http.Response = http.call(http.Method.Get, "/nope")
+        assert missing.status == 404u16
+    }
+}

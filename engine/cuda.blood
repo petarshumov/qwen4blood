@@ -1,0 +1,231 @@
+namespace qwen4blood
+
+shareable extern service Qk {
+    fn qk_init() -> i32 = "qk_init"
+    fn qk_shutdown() = "qk_shutdown"
+    fn qk_h_alloc(mut out: [u64], bytes: u64) -> i32 = "qk_h_alloc"
+    fn qk_free(h: u64) -> i32 = "qk_free"
+    fn qk_upload(h: u64, src: [u8]) -> i32 = "qk_upload"
+    fn qk_h_gemv_q8(ty: i32, w: u64, k: i32, n: i32, x: [f32], mut y: [f32]) -> i32 = "qk_h_gemv_q8"
+    fn qk_h_free_vram(mut out: [u64]) -> i32 = "qk_h_free_vram"
+    fn qk_h_gemv_batch(ty: i32, w: u64, k: i32, n: i32, x: [f32], batch: i32, mut y: [f32]) -> i32 = "qk_h_gemv_batch"
+    fn qk_h_gemv_q8_batch(ty: i32, w: u64, k: i32, n: i32, x: [f32], batch: i32, mut y: [f32]) -> i32 = "qk_h_gemv_q8_batch"
+    fn qk_h_moe_ffn_q8(tyg: i32, wg: u64, wu: u64, kg: i32, ng: i32, tyd: i32, wd: u64, kd: i32, nd: i32, ids: [u32], wsel: [f32], tysg: i32, wgs: u64, wus: u64, kgs: i32, tysd: i32, wds: u64, kds: i32, ws: f32, has_s: i32, x: [f32], mut y: [f32]) -> i32 = "qk_h_moe_ffn_q8"
+    fn qk_h_shexp_launch(tyg: i32, wg: u64, wu: u64, kg: i32, ng: i32, tyd: i32, wd: u64, kd: i32, nd: i32, ws: f32, x: [f32]) -> i32 = "qk_h_shexp_launch"
+    fn qk_h_shexp_result(mut y: [f32]) -> i32 = "qk_h_shexp_result"
+    fn qk_h_gdn(slot: i32, q: [f32], k: [f32], v: [f32], g: [f32], beta: [f32], mut state: [f32], mut out: [f32], d: i32, nkh: i32, nvh: i32, reset: i32) -> i32 = "qk_h_gdn"
+    fn qk_h_gdn_batch(slot: i32, q: [f32], k: [f32], v: [f32], g: [f32], beta: [f32], mut state: [f32], mut out: [f32], nt: i32, d: i32, nkh: i32, nvh: i32, reset: i32) -> i32 = "qk_h_gdn_batch"
+    fn qk_h_gdn_tail_prep(slot: i32, ty_qkv: i32, w_qkv: u64, k_qkv: i32, n_qkv: i32, cur: [f32], ty_ssm: i32, w_ssm: u64, k_ssm: i32, n_ssm: i32, conv_wt: [f32], gamma: [f32], state: [f32], hist: [f32], nkh: i32, nvh: i32, eps: f32, reset: i32) -> i32 = "qk_h_gdn_tail_prep"
+    fn qk_h_gdn_hist_export(slot: i32, hist: [f32]) -> i32 = "qk_h_gdn_hist_export"
+    fn qk_h_gdn_export(slot: i32, mut out: [f32]) -> i32 = "qk_h_gdn_export"
+    fn qk_h_gdn_hist_dirty(slot: i32) -> i32 = "qk_h_gdn_hist_dirty"
+    fn qk_h_gdn_tail_run(slot: i32, ty_qkv: i32, w_qkv: u64, k_qkv: i32, n_qkv: i32, cur: [f32], ty_beta: i32, w_beta: u64, k_beta: i32, n_beta: i32, dt: [f32], av: [f32], ty_ssm: i32, w_ssm: u64, k_ssm: i32, n_ssm: i32, conv_wt: [f32], gamma: [f32], mut state: [f32], mut hist: [f32], nkh: i32, nvh: i32, eps: f32, reset: i32, mut out: [f32]) -> i32 = "qk_h_gdn_tail_run"
+    fn qk_h_gdn_beta_batch(slot: i32, ty_beta: i32, w_beta: u64, k_beta: i32, n_beta: i32, dt: [f32], av: [f32], x: [f32], nt: i32, mut g_out: [f32], mut b_out: [f32]) -> i32 = "qk_h_gdn_beta_batch"
+    fn qk_h_gdn_snapshot_all() -> i32 = "qk_h_gdn_snapshot_all"
+    fn qk_h_gdn_restore_all() = "qk_h_gdn_restore_all"
+    fn qk_h_gdn_reset_all() = "qk_h_gdn_reset_all"
+    fn qk_h_attn_batch(slot: i32, q: [f32], kv: [f32], n_kv0: i32, n_tokens: i32, mask: [u8], mask_stride: i32, n_head: i32, n_head_kv: i32, head_dim: i32, kq_scale: f32, kv_token_stride: u64, k_base: u64, v_base: u64, mut out: [f32], reset: i32) -> i32 = "qk_h_attn_batch"
+    fn qk_h_attn_layer(slot: i32, cur: [f32], ty_q: i32, wq: u64, ty_k: i32, wk: u64, ty_v: i32, wv: u64, ty_o: i32, wo: u64, qn_w: [f32], kn_w: [f32], cos_v: [f32], sin_v: [f32], n_head: i32, n_head_kv: i32, head_dim: i32, n_rot: i32, eps: f32, kq_scale: f32, n_kv0: i32, mask: [u8], mut kv_host: [f32], kv_token_stride: u64, k_base: u64, v_base: u64, mut out: [f32], reset: i32) -> i32 = "qk_h_attn_layer"
+    fn qk_h_attn_layer_d(slot: i32, cur: [f32], ty_q: i32, wq: u64, ty_k: i32, wk: u64, ty_v: i32, wv: u64, ty_o: i32, wo: u64, qn_w: [f32], kn_w: [f32], cos_v: [f32], sin_v: [f32], n_head: i32, n_head_kv: i32, head_dim: i32, n_rot: i32, eps: f32, kq_scale: f32, n_kv0: i32, mask: [u8], mut kv_host: [f32], kv_token_stride: u64, k_base: u64, v_base: u64, mut out: [f32], reset: i32) -> i32 = "qk_h_attn_layer_d"
+    fn qk_h_attn_reset_all() = "qk_h_attn_reset_all"
+    fn qk_h_hc_mix(tyd: i32, wd: u64, kd: i32, nd: i32, tyu: i32, wu: u64, ku: i32, nu: i32, gamma: [f32], res: [f32], gid: i32, ne: i32, hcu: i32, eps: f32, inv_hc: f32, mut mixed: [f32], mut inject: [f32], has_inj: i32) -> i32 = "qk_h_hc_mix"
+    fn qk_h_hc_mix_batch(tyd: i32, wd: u64, kd: i32, nd: i32, tyu: i32, wu: u64, ku: i32, nu: i32, gamma: [f32], res: [f32], gid: i32, ne: i32, hcu: i32, eps: f32, inv_hc: f32, mut mixed: [f32], mut inject: [f32], nt: i32, has_inj: i32) -> i32 = "qk_h_hc_mix_batch"
+    fn qk_h_hc_mix_q8(tyd: i32, wd: u64, kd: i32, nd: i32, tyu: i32, wu: u64, ku: i32, nu: i32, gamma: [f32], res: [f32], gid: i32, ne: i32, hcu: i32, eps: f32, inv_hc: f32, mut mixed: [f32], mut inject: [f32], has_inj: i32) -> i32 = "qk_h_hc_mix_q8"
+    fn qk_h_hc_mix_q8x(tyd: i32, wd: u64, kd: i32, nd: i32, tyu: i32, wu: u64, ku: i32, nu: i32, gamma: [f32], res: [f32], gid: i32, ne: i32, hcu: i32, eps: f32, inv_hc: f32, mut mixed: [f32], mut inject: [f32], has_inj: i32, ty_e1: i32, w_e1: u64, k_e1: i32, n_e1: i32, ty_e2: i32, w_e2: u64, k_e2: i32, n_e2: i32, mut ext1: [f32], mut ext2: [f32], res_dev: i32) -> i32 = "qk_h_hc_mix_q8x"
+    fn qk_h_hc_res_load(res: [f32]) -> i32 = "qk_h_hc_res_load"
+    fn qk_h_hc_res_store(mut res: [f32]) -> i32 = "qk_h_hc_res_store"
+    fn qk_h_hc_combine(ne: i32, hcu: i32, w: [f32], src_mode: i32, host_src: [f32]) -> i32 = "qk_h_hc_combine"
+    fn qk_h_hc_dev_ok() -> i32 = "qk_h_hc_dev_ok"
+    fn qk_h_gdn_tail_finish_d(slot: i32, g: [f32], beta: [f32], nvh: i32, eps: f32) -> i32 = "qk_h_gdn_tail_finish_d"
+}
+
+pub fn kind_ty(kind: Kind) -> i32 {
+    match kind {
+        .F32 => 0
+        .F16 => 1
+        .Q8_0 => 8
+        .Q4_K => 12
+        .Q5_K => 13
+        .Q6_K => 14
+        .IQ4_NL => 20
+        .IQ4_XS => 23
+        .BF16 => 30
+    }
+}
+
+pub struct GpuTable {
+    pub ptrs: std.Map<str, u64>,
+    pub used: u64,
+    pub on: bool,
+    pub full: bool,
+}
+
+pub fn gpu_new() -> GpuTable {
+    GpuTable { ptrs: std.Map.new(), used: 0u64, on: false, full: false }
+}
+
+pub fn gpu_init() -> bool needs { Qk } {
+    Qk.qk_init() == 0
+}
+
+pub fn gpu_shutdown() needs { Qk } {
+    Qk.qk_shutdown()
+}
+
+pub fn gpu_free_vram() -> u64 needs { Qk } {
+    let buf: Vec<u64> = Vec.filled<u64>(2u64, 0u64)
+    if Qk.qk_h_free_vram(mut buf) != 0 { return 0u64 }
+    buf[0]
+}
+
+pub fn gpu_auto_bytes() -> u64 needs { Qk } {
+    let free: u64 = gpu_free_vram()
+    let headroom: u64 = GPU_AUTO_HEADROOM_MB * 1048576u64
+    if free <= headroom { return 0u64 }
+    let raw: u64 = (free - headroom) / 1048576u64
+    let mb: u64 = if raw > GPU_AUTO_CAP_MB { GPU_AUTO_CAP_MB } else { raw }
+    mb * 1048576u64
+}
+
+pub fn gpu_alloc(bytes: u64) -> u64 needs { Qk } {
+    let buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64)
+    let rc: i32 = Qk.qk_h_alloc(mut buf, bytes)
+    if rc != 0 { return 0u64 }
+    buf[0]
+}
+
+pub fn gpu_free(h: u64) needs { Qk } {
+    let _ = Qk.qk_free(h)
+}
+
+pub fn gpu_upload(h: u64, src: [u8]) -> bool needs { Qk } {
+    Qk.qk_upload(h, src) == 0
+}
+
+pub fn gpu_gemv_batch(kind: Kind, w: u64, k: u64, n: u64, x: [f32], batch: u64, mut y: [f32]) -> bool needs { Qk } {
+    Qk.qk_h_gemv_batch(kind_ty(kind), w, k.to_i32(), n.to_i32(), x, batch.to_i32(), mut y) == 0
+}
+
+pub fn gpu_hc_mix(ty_d: i32, wd: u64, kd: u64, nd: u64, ty_u: i32, wu: u64, ku: u64, nu: u64, gamma: [f32], res: [f32], gid: u32, ne: u64, hcu: u64, eps: f32, inv_hc: f32, mut mixed: [f32], mut inject: [f32], has_inj: bool) -> bool needs { Qk } {
+    let hi: i32 = if has_inj { 1 } else { 0 }
+    let rc: i32 = Qk.qk_h_hc_mix_q8(ty_d, wd, kd.to_i32(), nd.to_i32(), ty_u, wu, ku.to_i32(), nu.to_i32(), gamma, res, gid.to_i32(), ne.to_i32(), hcu.to_i32(), eps, inv_hc, mut mixed, mut inject, hi)
+    if rc == 0 { return true }
+    if rc == -1 {
+        return Qk.qk_h_hc_mix(ty_d, wd, kd.to_i32(), nd.to_i32(), ty_u, wu, ku.to_i32(), nu.to_i32(), gamma, res, gid.to_i32(), ne.to_i32(), hcu.to_i32(), eps, inv_hc, mut mixed, mut inject, hi) == 0
+    }
+    false
+}
+
+pub fn gpu_hc_mix_ext(ty_d: i32, wd: u64, kd: u64, nd: u64, ty_u: i32, wu: u64, ku: u64, nu: u64, gamma: [f32], res: [f32], gid: u32, ne: u64, hcu: u64, eps: f32, inv_hc: f32, mut mixed: [f32], mut inject: [f32], has_inj: bool, ty_e1: i32, w_e1: u64, k_e1: u64, n_e1: u64, ty_e2: i32, w_e2: u64, k_e2: u64, n_e2: u64, mut ext1: [f32], mut ext2: [f32], res_dev: bool) -> bool needs { Qk } {
+    let hi: i32 = if has_inj { 1 } else { 0 }
+    let rd: i32 = if res_dev { 1 } else { 0 }
+    let rc: i32 = Qk.qk_h_hc_mix_q8x(ty_d, wd, kd.to_i32(), nd.to_i32(), ty_u, wu, ku.to_i32(), nu.to_i32(), gamma, res, gid.to_i32(), ne.to_i32(), hcu.to_i32(), eps, inv_hc, mut mixed, mut inject, hi, ty_e1, w_e1, k_e1.to_i32(), n_e1.to_i32(), ty_e2, w_e2, k_e2.to_i32(), n_e2.to_i32(), mut ext1, mut ext2, rd)
+    rc == 0
+}
+
+pub fn gpu_hc_dev_ok() -> bool needs { Qk } {
+    Qk.qk_h_hc_dev_ok() == 1
+}
+
+pub fn gpu_hc_res_load(res: [f32]) -> bool needs { Qk } {
+    Qk.qk_h_hc_res_load(res) == 0
+}
+
+pub fn gpu_hc_res_store(mut res: [f32]) -> bool needs { Qk } {
+    Qk.qk_h_hc_res_store(mut res) == 0
+}
+
+pub fn gpu_hc_combine(ne: u64, hcu: u64, w: [f32], src_mode: i32, host_src: [f32]) -> bool needs { Qk } {
+    Qk.qk_h_hc_combine(ne.to_i32(), hcu.to_i32(), w, src_mode, host_src) == 0
+}
+
+pub fn gpu_hc_mix_batch(ty_d: i32, wd: u64, kd: u64, nd: u64, ty_u: i32, wu: u64, ku: u64, nu: u64, gamma: [f32], res: [f32], gid: u32, ne: u64, hcu: u64, eps: f32, inv_hc: f32, mut mixed: [f32], mut inject: [f32], nt: u64, has_inj: bool) -> bool needs { Qk } {
+    let hi: i32 = if has_inj { 1 } else { 0 }
+    Qk.qk_h_hc_mix_batch(ty_d, wd, kd.to_i32(), nd.to_i32(), ty_u, wu, ku.to_i32(), nu.to_i32(), gamma, res, gid.to_i32(), ne.to_i32(), hcu.to_i32(), eps, inv_hc, mut mixed, mut inject, nt.to_i32(), hi) == 0
+}
+
+pub fn gpu_gemv_q8(kind: Kind, w: u64, k: u64, n: u64, x: [f32], mut y: [f32]) -> bool needs { Qk } {
+    Qk.qk_h_gemv_q8(kind_ty(kind), w, k.to_i32(), n.to_i32(), x, mut y) == 0
+}
+
+pub fn gpu_gemv_q8_batch(kind: Kind, w: u64, k: u64, n: u64, x: [f32], batch: u64, mut y: [f32]) -> bool needs { Qk } {
+    Qk.qk_h_gemv_q8_batch(kind_ty(kind), w, k.to_i32(), n.to_i32(), x, batch.to_i32(), mut y) == 0
+}
+
+pub fn gpu_moe_ffn(tyg: i32, wg: u64, wu: u64, kg: u64, ng: u64, tyd: i32, wd: u64, kd: u64, nd: u64, ids: [u32], wsel: [f32], tysg: i32, wgs: u64, wus: u64, kgs: u64, tysd: i32, wds: u64, kds: u64, ws: f32, has_s: bool, x: [f32], mut y: [f32]) -> bool needs { Qk } {
+    let hs: i32 = if has_s { 1 } else { 0 }
+    Qk.qk_h_moe_ffn_q8(tyg, wg, wu, kg.to_i32(), ng.to_i32(), tyd, wd, kd.to_i32(), nd.to_i32(), ids, wsel, tysg, wgs, wus, kgs.to_i32(), tysd, wds, kds.to_i32(), ws, hs, x, mut y) == 0
+}
+
+pub fn gpu_shexp_launch(tyg: i32, wg: u64, wu: u64, kg: u64, ng: u64, tyd: i32, wd: u64, kd: u64, nd: u64, ws: f32, x: [f32]) -> bool needs { Qk } {
+    Qk.qk_h_shexp_launch(tyg, wg, wu, kg.to_i32(), ng.to_i32(), tyd, wd, kd.to_i32(), nd.to_i32(), ws, x) == 0
+}
+
+pub fn gpu_shexp_result(mut y: [f32]) -> bool needs { Qk } {
+    Qk.qk_h_shexp_result(mut y) == 0
+}
+
+
+pub fn gpu_gdn(slot: u32, q: [f32], k: [f32], v: [f32], g: [f32], beta: [f32], mut state: [f32], mut out: [f32], d: u32, nkh: u32, nvh: u32, reset: i32) -> bool needs { Qk } {
+    Qk.qk_h_gdn(slot.to_i32(), q, k, v, g, beta, mut state, mut out, d.to_i32(), nkh.to_i32(), nvh.to_i32(), reset) == 0
+}
+
+pub fn gpu_gdn_batch(slot: u32, q: [f32], k: [f32], v: [f32], g: [f32], beta: [f32], mut state: [f32], mut out: [f32], nt: u64, d: u32, nkh: u32, nvh: u32, reset: i32) -> bool needs { Qk } {
+    Qk.qk_h_gdn_batch(slot.to_i32(), q, k, v, g, beta, mut state, mut out, nt.to_i32(), d.to_i32(), nkh.to_i32(), nvh.to_i32(), reset) == 0
+}
+
+pub fn gpu_gdn_tail_prep(slot: u32, ty_qkv: i32, w_qkv: u64, k_qkv: u64, n_qkv: u64, cur: [f32], ty_ssm: i32, w_ssm: u64, k_ssm: u64, n_ssm: u64, conv_wt: [f32], gamma: [f32], state: [f32], hist: [f32], nkh: u32, nvh: u32, eps: f32, reset: i32) -> bool needs { Qk } {
+    Qk.qk_h_gdn_tail_prep(slot.to_i32(), ty_qkv, w_qkv, k_qkv.to_i32(), n_qkv.to_i32(), cur, ty_ssm, w_ssm, k_ssm.to_i32(), n_ssm.to_i32(), conv_wt, gamma, state, hist, nkh.to_i32(), nvh.to_i32(), eps, reset) == 0
+}
+
+pub fn gpu_gdn_tail_finish_d(slot: u32, g: [f32], beta: [f32], nvh: u32, eps: f32) -> bool needs { Qk } {
+    Qk.qk_h_gdn_tail_finish_d(slot.to_i32(), g, beta, nvh.to_i32(), eps) == 0
+}
+
+pub fn gpu_gdn_tail_run(slot: u32, ty_qkv: i32, w_qkv: u64, k_qkv: u64, n_qkv: u64, cur: [f32], ty_beta: i32, w_beta: u64, k_beta: u64, n_beta: u64, dt: [f32], av: [f32], ty_ssm: i32, w_ssm: u64, k_ssm: u64, n_ssm: u64, conv_wt: [f32], gamma: [f32], mut state: [f32], mut hist: [f32], nkh: u32, nvh: u32, eps: f32, reset: i32, mut out: [f32]) -> bool needs { Qk } {
+    Qk.qk_h_gdn_tail_run(slot.to_i32(), ty_qkv, w_qkv, k_qkv.to_i32(), n_qkv.to_i32(), cur, ty_beta, w_beta, k_beta.to_i32(), n_beta.to_i32(), dt, av, ty_ssm, w_ssm, k_ssm.to_i32(), n_ssm.to_i32(), conv_wt, gamma, mut state, mut hist, nkh.to_i32(), nvh.to_i32(), eps, reset, mut out) == 0
+}
+
+pub fn gpu_gdn_beta_batch(slot: u32, ty_beta: i32, w_beta: u64, k_beta: u64, n_beta: u64, dt: [f32], av: [f32], x: [f32], nt: u64, mut g_out: [f32], mut b_out: [f32]) -> bool needs { Qk } {
+    Qk.qk_h_gdn_beta_batch(slot.to_i32(), ty_beta, w_beta, k_beta.to_i32(), n_beta.to_i32(), dt, av, x, nt.to_i32(), mut g_out, mut b_out) == 0
+}
+
+pub fn gpu_gdn_hist_export(slot: u32, hist: [f32]) -> i32 needs { Qk } {
+    Qk.qk_h_gdn_hist_export(slot.to_i32(), hist)
+}
+
+pub fn gpu_gdn_export(slot: u32, mut out: [f32]) -> i32 needs { Qk } {
+    Qk.qk_h_gdn_export(slot.to_i32(), mut out)
+}
+
+pub fn gpu_gdn_hist_dirty(slot: u32) needs { Qk } {
+    let _ = Qk.qk_h_gdn_hist_dirty(slot.to_i32())
+}
+
+pub fn gpu_gdn_snapshot() -> bool needs { Qk } {
+    Qk.qk_h_gdn_snapshot_all() > 0
+}
+
+pub fn gpu_gdn_restore() needs { Qk } {
+    let _ = Qk.qk_h_gdn_restore_all()
+}
+
+pub fn gpu_attn_batch(slot: u32, q: [f32], kv: [f32], n_kv0: u32, n_tokens: u32, mask: [u8], mask_stride: u32, n_head: u32, n_head_kv: u32, head_dim: u32, kq_scale: f32, kv_token_stride: u64, k_base: u64, v_base: u64, mut out: [f32], reset: bool) -> bool needs { Qk } {
+    let r: i32 = if reset { 1 } else { 0 }
+    Qk.qk_h_attn_batch(slot.to_i32(), q, kv, n_kv0.to_i32(), n_tokens.to_i32(), mask, mask_stride.to_i32(), n_head.to_i32(), n_head_kv.to_i32(), head_dim.to_i32(), kq_scale, kv_token_stride, k_base, v_base, mut out, r) == 0
+}
+
+pub fn gpu_attn_layer(slot: u32, cur: [f32], ty_q: i32, wq: u64, ty_k: i32, wk: u64, ty_v: i32, wv: u64, ty_o: i32, wo: u64, qn_w: [f32], kn_w: [f32], cos_v: [f32], sin_v: [f32], n_head: u32, n_head_kv: u32, head_dim: u32, n_rot: u32, eps: f32, kq_scale: f32, n_kv0: u32, mask: [u8], mut kv_host: [f32], kv_token_stride: u64, k_base: u64, v_base: u64, mut out: [f32], reset: bool) -> bool needs { Qk } {
+    let r: i32 = if reset { 1 } else { 0 }
+    Qk.qk_h_attn_layer(slot.to_i32(), cur, ty_q, wq, ty_k, wk, ty_v, wv, ty_o, wo, qn_w, kn_w, cos_v, sin_v, n_head.to_i32(), n_head_kv.to_i32(), head_dim.to_i32(), n_rot.to_i32(), eps, kq_scale, n_kv0.to_i32(), mask, mut kv_host, kv_token_stride, k_base, v_base, mut out, r) == 0
+}
+
+pub fn gpu_attn_layer_dev(slot: u32, cur: [f32], ty_q: i32, wq: u64, ty_k: i32, wk: u64, ty_v: i32, wv: u64, ty_o: i32, wo: u64, qn_w: [f32], kn_w: [f32], cos_v: [f32], sin_v: [f32], n_head: u32, n_head_kv: u32, head_dim: u32, n_rot: u32, eps: f32, kq_scale: f32, n_kv0: u32, mask: [u8], mut kv_host: [f32], kv_token_stride: u64, k_base: u64, v_base: u64, mut out: [f32], reset: bool) -> bool needs { Qk } {
+    let r: i32 = if reset { 1 } else { 0 }
+    Qk.qk_h_attn_layer_d(slot.to_i32(), cur, ty_q, wq, ty_k, wk, ty_v, wv, ty_o, wo, qn_w, kn_w, cos_v, sin_v, n_head.to_i32(), n_head_kv.to_i32(), head_dim.to_i32(), n_rot.to_i32(), eps, kq_scale, n_kv0.to_i32(), mask, mut kv_host, kv_token_stride, k_base, v_base, mut out, r) == 0
+}
+
+pub fn gpu_state_reset() needs { Qk } {
+    Qk.qk_h_gdn_reset_all()
+    Qk.qk_h_attn_reset_all()
+}

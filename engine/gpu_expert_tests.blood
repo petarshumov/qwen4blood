@@ -1,0 +1,183 @@
+namespace qwen4blood
+
+priv fn gpu_expert_tests_model_dir() -> str needs { std.sys.Env } {
+    let home: str = std.os.env("HOME") ?? "."
+    let dir: str = std.os.env("Q4B_MODEL_DIR") ?? "$home/models/qwen4/UD-IQ4_XS"
+    if dir.is_empty() { "$home/models/qwen4/UD-IQ4_XS" } else { dir }
+}
+
+priv fn slice_max_err(m: Model4, name: str, row0: u64, n_rows: u64, x: [f32]) -> f32 needs { Qk, std.tasks.Tasks } {
+    let t: TensorRef = tget(m.store, name)
+    let tb: [u8] = tensor_bytes(m.store, t)
+    let rb: u64 = row_bytes(t)
+    let out_g = Vec.filled<f32>(n_rows, 0.0)
+    lin_off(m, name, row0, n_rows, x, mut out_g)
+    let refv = Vec.filled<f32>(n_rows, 0.0)
+    let buf = Vec.filled<f32>(t.ne0, 0.0)
+    matvec_quant(t.kind, tb, rb, row0, n_rows, x, mut refv, mut buf)
+    let max_err: f32 = 0.0
+    for r in 0..n_rows {
+        let d: f32 = (out_g[r] - refv[r]).abs()
+        let den: f32 = 1.0 + refv[r].abs()
+        let rel: f32 = d / den
+        if rel > max_err { max_err = rel }
+    }
+    max_err
+}
+
+test "gpu expert slices match cpu rows" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = gpu_expert_tests_model_dir()
+        if std.sys.Fs.exists(dir)? {
+            let budget: u64 = 2600000000u64
+            if gpu_free_vram() > budget + 536870912u64 {
+                let m: Model4 = load(dir)?
+                let used: u64 = gpu_enable(mut m, budget)
+                assert m.gpu.on
+                assert used == 2578436096u64
+                assert m.gpu.ptrs.contains_str("blk.0.ffn_gate_exps.weight")
+                assert m.gpu.ptrs.contains_str("blk.0.ffn_up_exps.weight")
+                assert m.gpu.ptrs.contains_str("blk.0.ffn_down_exps.weight")
+                assert !m.gpu.ptrs.contains_str("blk.1.ffn_gate_exps.weight")
+                let x2: Vec<f32> = Vec.filled<f32>(2048u64, 0.0)
+                for i in 0..2048u64 { x2[i] = ((i % 23u64).to_f32() - 11.0) * 0.013 }
+                let xd: Vec<f32> = Vec.filled<f32>(512u64, 0.0)
+                for i in 0..512u64 { xd[i] = ((i % 19u64).to_f32() - 9.0) * 0.017 }
+                let es: [u64; 5] = [0u64, 1u64, 7u64, 128u64, 255u64]
+                for e in es {
+                    let eg: f32 = slice_max_err(m, "blk.0.ffn_gate_exps.weight", e * 512u64, 512u64, x2)
+                    assert eg < 1.0e-4
+                    let eu: f32 = slice_max_err(m, "blk.0.ffn_up_exps.weight", e * 512u64, 512u64, x2)
+                    assert eu < 1.0e-4
+                    let ed: f32 = slice_max_err(m, "blk.0.ffn_down_exps.weight", e * 2048u64, 2048u64, xd)
+                    assert ed < 1.0e-4
+                }
+                let Model4 { store: store, cfg: _, gpu: _ } = move m
+                close(move store)
+                gpu_shutdown()
+            }
+        }
+    }
+}
+
+test "gpu fused moe ffn matches cpu act path" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = gpu_expert_tests_model_dir()
+        if std.sys.Fs.exists(dir)? {
+            let budget: u64 = 2600000000u64
+            if gpu_free_vram() > budget + 536870912u64 {
+                let m: Model4 = load(dir)?
+                let _used: u64 = gpu_enable(mut m, budget)
+                assert m.gpu.on
+                let ne: u64 = 2048u64
+                let n_ff: u64 = 512u64
+                let x: Vec<f32> = Vec.filled<f32>(ne, 0.0)
+                for i in 0..ne { x[i] = ((i % 29u64).to_f32() - 14.0) * 0.011 }
+                let ids: [u32; 3] = [0u32, 7u32, 255u32]
+                let wsel: [f32; 3] = [0.5, 0.2, 0.3]
+                let sg: f32 = 0.37
+                let gname: str = "blk.0.ffn_gate_exps.weight"
+                let uname: str = "blk.0.ffn_up_exps.weight"
+                let dname: str = "blk.0.ffn_down_exps.weight"
+                let sgname: str = "blk.0.ffn_gate_shexp.weight"
+                let suname: str = "blk.0.ffn_up_shexp.weight"
+                let sdname: str = "blk.0.ffn_down_shexp.weight"
+                let tg: TensorRef = tget(m.store, gname)
+                let tu: TensorRef = tget(m.store, uname)
+                let td: TensorRef = tget(m.store, dname)
+                let tgs: TensorRef = tget(m.store, sgname)
+                let tus: TensorRef = tget(m.store, suname)
+                let tds: TensorRef = tget(m.store, sdname)
+                let hg: u64 = m.gpu.ptrs.lookup(gname) ?? 0u64
+                let hu: u64 = m.gpu.ptrs.lookup(uname) ?? 0u64
+                let hd: u64 = m.gpu.ptrs.lookup(dname) ?? 0u64
+                let hgs: u64 = m.gpu.ptrs.lookup(sgname) ?? 0u64
+                let hus: u64 = m.gpu.ptrs.lookup(suname) ?? 0u64
+                let hds: u64 = m.gpu.ptrs.lookup(sdname) ?? 0u64
+                let have_all: bool = hg != 0u64 && hu != 0u64 && hd != 0u64 && hgs != 0u64 && hus != 0u64 && hds != 0u64
+                if have_all {
+                    let out = Vec.filled<f32>(ne, 0.0)
+                    let ok: bool = gpu_moe_ffn(kind_ty(tg.kind), hg, hu, tg.ne0, tg.ne1, kind_ty(td.kind), hd, td.ne0, td.ne1, ids, wsel, kind_ty(tgs.kind), hgs, hus, tgs.ne0, kind_ty(tds.kind), hds, tds.ne0, sg, true, x.view_of(), mut out)
+                    assert ok
+                    let bg: [u8] = tensor_bytes(m.store, tg)
+                    let bu: [u8] = tensor_bytes(m.store, tu)
+                    let bd: [u8] = tensor_bytes(m.store, td)
+                    let bgs: [u8] = tensor_bytes(m.store, tgs)
+                    let bus: [u8] = tensor_bytes(m.store, tus)
+                    let bds: [u8] = tensor_bytes(m.store, tds)
+                    let rg: u64 = row_bytes(tg)
+                    let ru: u64 = row_bytes(tu)
+                    let rd: u64 = row_bytes(td)
+                    let rgs: u64 = row_bytes(tgs)
+                    let rus: u64 = row_bytes(tus)
+                    let rds: u64 = row_bytes(tds)
+                    let gate = Vec.filled<f32>(n_ff, 0.0)
+                    let up = Vec.filled<f32>(n_ff, 0.0)
+                    let act = Vec.filled<f32>(n_ff, 0.0)
+                    let down = Vec.filled<f32>(ne, 0.0)
+                    let ref = Vec.filled<f32>(ne, 0.0)
+                    let kb = Vec.filled<f32>(ne, 0.0)
+                    let kd2 = Vec.filled<f32>(n_ff, 0.0)
+                    for j in 0..3u64 {
+                        let e: u64 = ids[j].to_u64()
+                        matvec_quant(tg.kind, bg, rg, e * n_ff, n_ff, x.view_of(), mut gate, mut kb)
+                        matvec_quant(tu.kind, bu, ru, e * n_ff, n_ff, x.view_of(), mut up, mut kb)
+                        for i in 0..n_ff { act[i] = silu(gate[i]) * up[i] }
+                        matvec_quant(td.kind, bd, rd, e * ne, ne, act.view_of(), mut down, mut kd2)
+                        let wj: f32 = wsel[j]
+                        for i in 0..ne { ref[i] += down[i] * wj }
+                    }
+                    matvec_quant(tgs.kind, bgs, rgs, 0u64, n_ff, x.view_of(), mut gate, mut kb)
+                    matvec_quant(tus.kind, bus, rus, 0u64, n_ff, x.view_of(), mut up, mut kb)
+                    for i in 0..n_ff { act[i] = silu(gate[i]) * up[i] }
+                    matvec_quant(tds.kind, bds, rds, 0u64, ne, act.view_of(), mut down, mut kd2)
+                    for i in 0..ne { ref[i] += down[i] * sg }
+                    let max_err: f32 = 0.0
+                    for i in 0..ne {
+                        let d: f32 = (out[i] - ref[i]).abs()
+                        let rel: f32 = d / (1.0 + ref[i].abs())
+                        if rel > max_err { max_err = rel }
+                    }
+                    assert max_err < 1.0e-4
+                }
+
+                let Model4 { store: store, cfg: _, gpu: _ } = move m
+                close(move store)
+                gpu_shutdown()
+            }
+        }
+    }
+}
+
+test "gpu_enable fills dense then expert layers per budget" {
+    provide { std.sys.Host, Qk, std.tasks.PoolTasks } {
+        let dir: str = gpu_expert_tests_model_dir()
+        if std.sys.Fs.exists(dir)? {
+            let budgets: [u64; 3] = [2400u64 * 1048576u64, 4096u64 * 1048576u64, 6144u64 * 1048576u64]
+            let exp_layers: [u64; 3] = [0u64, 4u64, 9u64]
+            let exp_used: [u64; 3] = [2142228480u64, 3887058944u64, 6068097024u64]
+            for k in 0..3u64 {
+                let budget: u64 = budgets[k]
+                if gpu_free_vram() > budget + 536870912u64 {
+                    let m: Model4 = load(dir)?
+                    let used: u64 = gpu_enable(mut m, budget)
+                    assert m.gpu.on
+                    assert used == exp_used[k]
+                    let n_lo: u64 = exp_layers[k]
+                    for il in 0..40u64 {
+                        let b: str = "blk.${il}."
+                        let has_g: bool = m.gpu.ptrs.contains_str("${b}ffn_gate_exps.weight")
+                        let has_u: bool = m.gpu.ptrs.contains_str("${b}ffn_up_exps.weight")
+                        let has_d: bool = m.gpu.ptrs.contains_str("${b}ffn_down_exps.weight")
+                        assert has_g == has_u
+                        assert has_u == has_d
+                        assert has_g == (il < n_lo)
+                    }
+                    let Model4 { store: store, cfg: _, gpu: _ } = move m
+                    close(move store)
+                    gpu_shutdown()
+                }
+            }
+        }
+    }
+}
