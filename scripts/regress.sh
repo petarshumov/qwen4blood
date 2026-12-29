@@ -11,7 +11,7 @@
 #   scripts/run-remote.sh 'sh ../scripts/regress.sh --budgets 0,768' # extra budgets
 #   scripts/run-remote.sh 'sh ../scripts/regress.sh --no-build'
 #   scripts/run-remote.sh 'sh ../scripts/regress.sh --no-kld'        # ids gate only
-#   scripts/run-remote.sh 'sh ../scripts/regress.sh --kld-long'      # + 214-token gpu214[2400,auto]
+#   scripts/run-remote.sh 'sh ../scripts/regress.sh --kld-long --kld-long-budgets 2400,auto'  # 214-token rows
 #
 # Builds engine/qwen4blood unless --no-build, serializes on the shared GPU lock
 # with flock, and exits 0 only when every requested budget matches all 16 ids
@@ -24,6 +24,7 @@ lock=${Q4B_GPU_LOCK-/tmp/qwen4blood-gpu.lock}
 build=1
 kld=1
 kldlong=0
+kldlongbudgets=
 n=$#
 i=0
 while [ "$i" -lt "$n" ]; do
@@ -35,6 +36,8 @@ while [ "$i" -lt "$n" ]; do
     --no-kld) kld=0 ;;
     --kld) kld=1 ;;
     --kld-long) kldlong=1 ;;
+    --kld-long-budgets)
+      if [ $# -gt 0 ]; then kldlongbudgets=$1; shift; i=$((i + 1)); fi ;;
     *) set -- "$@" "$a" ;;
   esac
   i=$((i + 1))
@@ -66,9 +69,15 @@ run_gate python3 "$prog" --lock none "$@" || rc=$?
 if [ "$kld" = 1 ]; then
   krc=0
   if [ "$kldlong" = 1 ]; then
-    run_gate python3 "$root/tools/kld_gate.py" --lock none \
-      --engine-dir "$engine" --fixture "$root/tests/ref/gen_prompt_seq.json" \
-      --long || krc=$?
+    if [ -n "$kldlongbudgets" ]; then
+      run_gate python3 "$root/tools/kld_gate.py" --lock none \
+        --engine-dir "$engine" --fixture "$root/tests/ref/gen_prompt_seq.json" \
+        --long --long-budgets "$kldlongbudgets" || krc=$?
+    else
+      run_gate python3 "$root/tools/kld_gate.py" --lock none \
+        --engine-dir "$engine" --fixture "$root/tests/ref/gen_prompt_seq.json" \
+        --long || krc=$?
+    fi
   else
     run_gate python3 "$root/tools/kld_gate.py" --lock none \
       --engine-dir "$engine" --fixture "$root/tests/ref/gen_prompt_seq.json" || krc=$?
